@@ -10,6 +10,7 @@ import { hasSidebarLayoutEntries } from "@/lib/sidebar/sidebarLayout";
 import type { ConnectionConfigBundle } from "@/lib/connection/connectionConfigTransfer";
 import type { ConnectionConfig, DatabaseType, SidebarLayout } from "@/types/database";
 import type { ConnectionListSortMode } from "@/lib/sidebar/connectionListSort";
+import type { SqlServerMaintenanceSource } from "@/lib/database/sqlServerMaintenanceSql";
 
 const showTransferDialog = ref(false);
 const transferTaskId = ref<string | null>(null);
@@ -30,6 +31,7 @@ const showDamengDumpDialog = ref(false);
 const damengDumpPrefillConnectionId = ref("");
 const damengDumpPrefillDatabase = ref("");
 const damengDumpMode = ref<"export" | "import">("export");
+const sqlServerMaintenance = ref<SqlServerMaintenanceSource | null>(null);
 const showTableDataGenerateDialog = ref(false);
 const tableDataGenerateSessionId = ref<string | null>(null);
 const showFieldLineageDialog = ref(false);
@@ -367,6 +369,14 @@ export function useDialogSources() {
         connectionStore.damengDumpSource = null;
       },
     );
+    watch(
+      () => connectionStore.sqlServerMaintenanceSource,
+      (source) => {
+        if (!source) return;
+        sqlServerMaintenance.value ??= source;
+        connectionStore.sqlServerMaintenanceSource = null;
+      },
+    );
 
     watch(
       () => connectionStore.tableDataGenerateSource,
@@ -656,6 +666,7 @@ export function useDialogSources() {
     damengDumpPrefillConnectionId,
     damengDumpPrefillDatabase,
     damengDumpMode,
+    sqlServerMaintenance,
     showTableDataGenerateDialog,
     tableDataGenerateSessionId,
     showFieldLineageDialog,
