@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::connection::AppState;
+use dbx_core::admin::sqlserver_security::{self, SqlServerSecurityOutcome, SqlServerSecurityRequest};
 use dbx_core::backend_error::BackendError;
 use dbx_core::db;
 use dbx_core::models::connection::DatabaseType;
@@ -75,6 +76,18 @@ fn manual_transaction_command_error(error: String) -> ManualTransactionCommandEr
     } else {
         ManualTransactionCommandError::Legacy(error)
     }
+}
+
+#[tauri::command]
+pub async fn apply_sqlserver_security(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    request: serde_json::Value,
+) -> Result<SqlServerSecurityOutcome, String> {
+    Ok(match serde_json::from_value::<SqlServerSecurityRequest>(request) {
+        Ok(request) => sqlserver_security::apply_sqlserver_security(&state, &connection_id, request).await,
+        Err(_) => SqlServerSecurityOutcome::Rejected { reason: "Invalid SQL Server security request.".into() },
+    })
 }
 
 #[tauri::command]

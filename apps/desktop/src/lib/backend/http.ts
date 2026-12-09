@@ -1738,6 +1738,13 @@ export async function exportDocsHtml(filePath: string, snapshot: SchemaSnapshot,
 // Query
 // ---------------------------------------------------------------------------
 
+export async function applySqlServerSecurity(connectionId: string, request: import("@/lib/database/sqlServerSecurity").SqlServerSecurityChange): Promise<import("@/lib/database/sqlServerSecurity").SqlServerSecurityOutcome> {
+  const response = await fetch(apiUrl("/api/query/sqlserver-security"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ connectionId, request }) });
+  if ([400, 401, 403, 413, 415, 422].includes(response.status)) return { status: "rejected" };
+  if (!response.ok) throw new Error("SQL Server security response was not received");
+  return response.json();
+}
+
 export async function executeQuery(
   connectionId: string,
   database: string,

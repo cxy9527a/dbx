@@ -9,6 +9,7 @@ import { mongodbDatabaseDumpZhTW as mongoDump } from "./mongodbDatabaseDump";
 import { damengDumpZhTW as damengDump } from "./damengDump";
 import { oracleDatapumpZhTW as oracleDatapump } from "./oracleDatapump";
 import { sqlServerMaintenanceZhTW as sqlServerMaintenance } from "./sqlServerMaintenance";
+import { sqlServerSecurityZhTW as sqlServerSecurity } from "./sqlServerSecurity";
 import { meilisearchManagementZhTW } from "./meilisearchManagement";
 import docs from "./docs/zh-TW";
 import { dataDictionaryZhTW as dataDictionary } from "./dataDictionaryMessages";
@@ -468,6 +469,7 @@ export default withEnglishFallback({
   damengDump,
   oracleDatapump,
   sqlServerMaintenance,
+  sqlServerSecurity,
   cellTransform: {
     title: "轉換預覽",
     description: "將目前內容轉換後檢視或複製，不改變原值和編輯草稿。",

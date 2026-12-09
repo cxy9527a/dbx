@@ -21,6 +21,7 @@ const DamengDumpDialog = defineAsyncComponent(() => import("@/components/documen
 const OracleDatapumpDialog = defineAsyncComponent(() => import("@/components/document/OracleDatapumpDialog.vue"));
 const OracleDatapumpTaskIndicator = defineAsyncComponent(() => import("@/components/document/OracleDatapumpTaskIndicator.vue"));
 const SqlServerMaintenanceDialog = defineAsyncComponent(() => import("@/components/document/SqlServerMaintenanceDialog.vue"));
+const SqlServerSecurityDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerSecurityDialog.vue"));
 const FieldLineageDialog = defineAsyncComponent(() => import("@/components/lineage/FieldLineageDialog.vue"));
 const ConfigPassphraseDialog = defineAsyncComponent(() => import("@/components/config/ConfigPassphraseDialog.vue"));
 const ConfigConnectionSelectDialog = defineAsyncComponent(() => import("@/components/config/ConfigConnectionSelectDialog.vue"));
@@ -332,6 +333,7 @@ watch(
   <OracleDatapumpDialog v-if="dialogs.showOracleDatapumpDialog.value" v-model:open="dialogs.showOracleDatapumpDialog.value" :connection-id="dialogs.oracleDatapumpPrefillConnectionId.value" :database="dialogs.oracleDatapumpPrefillDatabase.value" :mode="dialogs.oracleDatapumpMode.value" />
   <OracleDatapumpTaskIndicator />
   <SqlServerMaintenanceDialog v-if="dialogs.sqlServerMaintenance.value" :source="dialogs.sqlServerMaintenance.value" @close="dialogs.sqlServerMaintenance.value = null" />
+  <SqlServerSecurityDialog v-if="dialogs.sqlServerSecurity.value" :source="dialogs.sqlServerSecurity.value" @close="dialogs.sqlServerSecurity.value = null" />
   <DataGenerateDialog
     v-if="dialogs.showTableDataGenerateDialog.value"
     v-model:open="dialogs.showTableDataGenerateDialog.value"

@@ -200,6 +200,7 @@ import {
   shouldRunTreeNodeRowAction,
   sidebarTablePointerClickPolicy,
   sidebarTablePointerDoubleClickPolicy,
+  sqlServerSecurityPrincipalKind,
   treeNodeRowAction,
   treeNodeRowDoubleClickAction,
 } from "@/lib/sidebar/treeNodeClick";
@@ -308,6 +309,8 @@ import { rankSavedSqlHistory, type SavedSqlHistoryScope } from "@/lib/savedSql/s
 import { savedSqlClipboardFileIds, savedSqlPasteTargetForNode } from "@/lib/savedSql/savedSqlClipboard";
 import { exportSavedSqlFileContent } from "@/lib/savedSql/savedSqlExport";
 import { isSqlServerLinkedNode } from "@/lib/database/sqlServerLinkedServers";
+import { supportsSqlServerSecurity } from "@/lib/database/sqlServerSecurity";
+import { isSqlServerSecurityFolderType, sqlServerSecurityGroupKind } from "@/lib/sidebar/treeNodeGroup";
 import { flattenTree } from "@/composables/useFlatTree";
 import {
   createDatabaseCollationOptionsForCharset,
@@ -1078,6 +1081,27 @@ async function toggle(requestId = beginNavigationRequest()) {
     }
     return;
   }
+  if (isSqlServerSecurityFolderType(node.type)) {
+    const live = findSidebarActionTarget(connectionStore.treeNodes, node);
+    if (!live?.connectionId || !supportsSqlServerSecurity(connectionStore.getConfig(live.connectionId))) return;
+    const wasExpanded = !!node.isExpanded;
+    emit("search-toggle", node);
+    // Publish intent before loading so closing/reopening never waits on a catalog request.
+    emitNodeToggled(node, wasExpanded);
+    if (wasExpanded) {
+      if (live.isLoading) connectionStore.cancelTreeNodeLoad(live.id);
+      for (const child of live.children ?? []) {
+        if (child.isLoading) connectionStore.cancelTreeNodeLoad(child.id);
+      }
+    } else if (node.type !== "sqlserver-security") {
+      try {
+        await connectionStore.loadTreeNodeChildren(live);
+      } catch (error) {
+        if (isCurrentNavigationRequest(requestId)) toast(`${t(node.label)}: ${translateBackendError(t, error)}`, 5000);
+      }
+    }
+    return;
+  }
   // PostgreSQL-family custom types without members (enum/domain/range/base) do
   // not toggle; only composite types expand into their member list.
   if (node.type === "type" && customTypeCapabilities(currentDatabaseType()).details && node.hasMembers === false) return;
@@ -1413,6 +1437,23 @@ async function toggle(requestId = beginNavigationRequest()) {
   }
 }
 
+function openSqlServerSecurityDialog() {
+  // A menu can outlive the principal it was built for. Never open from its snapshot.
+  const live = findSidebarActionTarget(connectionStore.treeNodes, activeNode.value);
+  const connectionId = live?.connectionId;
+  if (!live || !connectionId) return;
+  const config = connectionStore.getConfig(connectionId);
+  if (!supportsSqlServerSecurity(config)) return;
+
+  const kind = sqlServerSecurityPrincipalKind(live.type);
+  if (kind && live.sqlServerPrincipal) {
+    connectionStore.sqlServerSecuritySource = { connectionId, kind, principal: { id: live.sqlServerPrincipal.id, name: live.label } };
+    return;
+  }
+  const groupKind = sqlServerSecurityGroupKind(live.type);
+  if (groupKind && !config?.read_only) connectionStore.sqlServerSecuritySource = { connectionId, kind: groupKind };
+}
+
 function runRowClickAction(clickDetail: number) {
   const node = activeNode.value;
   if (node.type === "load-more") {
@@ -1450,6 +1491,10 @@ function runRowClickAction(clickDetail: number) {
   // between adjacent rows. Nacos entries are idempotent navigation targets, so
   // do not mistake that rapid one-click switching for a double-click toggle.
   if (!shouldRunTreeNodeRowAction(action, clickDetail, isGroupLabel(node) || isRepeatableNavigationTreeNode(node.type))) return;
+  if (action === "open-sqlserver-principal-properties") {
+    openSqlServerSecurityDialog();
+    return;
+  }
   // A double click emits click(detail=2) before dblclick. Claim ownership only
   // after that follow-up click has resolved to a real action, otherwise it
   // makes the first click's pending connection/expansion request look stale.
@@ -1543,6 +1588,12 @@ function isEditableShortcutTarget(target: EventTarget | null): boolean {
 function onKeydown(event: KeyboardEvent) {
   claimTreeItemDialogOwnership();
   if ((!isSelected.value && !isMultiSelected.value) || isEditableShortcutTarget(event.target)) return;
+  if (event.key === "Enter" && !event.isComposing && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && sqlServerSecurityPrincipalKind(activeNode.value.type)) {
+    if (!event.repeat) openSqlServerSecurityDialog();
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   if (isPasteTreeClipboardShortcut(event)) {
     if (!requestPasteTreeClipboard()) return;
     event.preventDefault();
@@ -1814,6 +1865,7 @@ function refreshNode(targetNode?: TreeNode): boolean {
 
 function canRefreshTreeNodeShortcut(): boolean {
   const type = activeNode.value.type;
+  if (isSqlServerSecurityFolderType(type)) return true;
   if (type === "connection" || type === "database" || type === "schema" || type === "table" || type === "view" || type === "materialized_view" || type === "sequence" || type === "trigger" || type === "event" || type === "package" || type === "procedure" || type === "function") {
     return true;
   }
@@ -2018,6 +2070,10 @@ function onDoubleClick(event: MouseEvent) {
   // Most trailing dblclick events are intentionally inert in single-click
   // mode, but field and index rows have an explicit editor action.
   if (action === "none") return;
+  if (action === "open-sqlserver-principal-properties") {
+    if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) openSqlServerSecurityDialog();
+    return;
+  }
   const requestId = beginNavigationRequest();
   if (action === "open-database-browser") {
     void openDatabaseBrowser();
@@ -8616,6 +8672,23 @@ function buildDatabaseSidebarMenu(context: SidebarMenuFactoryContext): boolean {
 
 function buildSpecialSidebarMenu(context: SidebarMenuFactoryContext): boolean {
   const { node, items } = context;
+
+  const securityFolder = isSqlServerSecurityFolderType(node.type);
+  if (securityFolder || sqlServerSecurityPrincipalKind(node.type)) {
+    const config = node.connectionId ? connectionStore.getConfig(node.connectionId) : undefined;
+    if (!supportsSqlServerSecurity(config)) return true;
+    if (securityFolder) {
+      const kind = sqlServerSecurityGroupKind(node.type);
+      if (kind && !config?.read_only) {
+        const actionId = kind === "login" ? "sqlServerSecurity.newLogin" : "sqlServerSecurity.newRole";
+        items.push({ sidebarActionId: actionId, label: t(actionId), action: openSqlServerSecurityDialog, icon: Plus });
+      }
+      items.push({ sidebarActionId: "contextMenu.refreshChildren", label: t("contextMenu.refreshChildren"), action: refresh, icon: RefreshCw, shortcut: shortcutRefresh.value });
+    } else {
+      items.push({ sidebarActionId: "sqlServerSecurity.properties", label: t("sqlServerSecurity.properties"), action: openSqlServerSecurityDialog, icon: Settings2 });
+    }
+    return true;
+  }
 
   if (node.type === "saved-sql-root" || node.type === "saved-sql-folder") {
     if (supportsConnectionQueryActions(currentDatabaseType())) {

@@ -2259,6 +2259,10 @@ export async function listDataTypes(connectionId: string, database: string): Pro
   return invoke("list_data_types", { connectionId, database });
 }
 
+export async function applySqlServerSecurity(connectionId: string, request: import("@/lib/database/sqlServerSecurity").SqlServerSecurityChange): Promise<import("@/lib/database/sqlServerSecurity").SqlServerSecurityOutcome> {
+  return invoke("apply_sqlserver_security", { connectionId, request });
+}
+
 export async function executeQuery(
   connectionId: string,
   database: string,

@@ -9,6 +9,7 @@ import { gaussdbConnectionMode } from "@/lib/database/jdbcDialect";
 import { exactOracleTriggerMetadata, exactOracleTriggerNodeMetadata, oracleTriggerIdentityKey, oracleTriggerReadOptions, oracleTriggerObjectReadOptions } from "@/lib/database/oracleTriggerIdentity";
 import { nativeJobAdminEngine } from "@/lib/database/nativeJobAdmin";
 import type { SqlServerMaintenanceSource } from "@/lib/database/sqlServerMaintenanceSql";
+import { listSqlServerPrincipals, supportsSqlServerSecurity, type SqlServerSecurityKind, type SqlServerSecuritySource } from "@/lib/database/sqlServerSecurity";
 import { supportsSchemaIndexManagement } from "@/lib/database/databaseObjectCapabilities";
 import { pagesTablePartitionsWithRootPage, loadsChildTablesOnDemand } from "@/lib/database/databaseFeatureSupport";
 import { notifyComponentUpdatesChanged } from "@/lib/updates/componentUpdateEvents";
@@ -116,7 +117,7 @@ import {
   type TableVGroupLayout,
   type TableVGroupScope,
 } from "@/lib/table/tableVGroup";
-import { isTreeGroupNodeType } from "@/lib/sidebar/treeNodeGroup";
+import { isTreeGroupNodeType, sqlServerSecurityGroupKind } from "@/lib/sidebar/treeNodeGroup";
 import {
   buildConnectionConfigBundle,
   parseConnectionConfigObject,
@@ -741,6 +742,7 @@ export const useConnectionStore = defineStore("connection", () => {
   const damengDumpSource = ref<{ connectionId: string; database: string; mode: "export" | "import" } | null>(null);
   const oracleDatapumpSource = ref<{ connectionId: string; database: string; mode: "export" | "import" } | null>(null);
   const sqlServerMaintenanceSource = ref<SqlServerMaintenanceSource | null>(null);
+  const sqlServerSecuritySource = ref<SqlServerSecuritySource | null>(null);
   const mongoImportSource = ref<{
     connectionId: string;
     database: string;
@@ -2171,6 +2173,7 @@ export const useConnectionStore = defineStore("connection", () => {
       node.type === "dameng-roles" ||
       node.type === "dameng-job-admin" ||
       node.type === "database-job-admin" ||
+      node.type === "sqlserver-security" ||
       node.type === "group-tablespaces" ||
       node.type === "saved-sql-root"
     );
@@ -2367,6 +2370,8 @@ export const useConnectionStore = defineStore("connection", () => {
           // Virtual group containers are rebuilt from the layout on every projection;
           // stale copies must never override the freshly computed arrangement.
           if (child.type === "table-vgroup") return child;
+          // Security owns its live lists independently of database metadata normalization.
+          if (child.type === "sqlserver-security" && old?.type === child.type) return old;
           if (old?.isLoading) {
             const isExpanded = old.isExpanded;
             const isLoading = old.isLoading;
@@ -2625,6 +2630,24 @@ export const useConnectionStore = defineStore("connection", () => {
     });
   }
 
+  function buildSqlServerSecurityNode(connectionId: string, existingConnectionNode?: TreeNode): TreeNode | undefined {
+    if (!supportsSqlServerSecurity(getConfig(connectionId))) return;
+    const existing = existingConnectionNode?.children?.find((child) => child.type === "sqlserver-security");
+    if (existing) return existing;
+    const id = `${connectionId}:__sqlserver_security`;
+    return {
+      id,
+      type: "sqlserver-security",
+      label: "sqlServerSecurity.security",
+      connectionId,
+      isExpanded: false,
+      children: [
+        { id: `${id}:logins`, type: "sqlserver-logins", label: "sqlServerSecurity.logins", connectionId, isExpanded: false, children: [] },
+        { id: `${id}:server-roles`, type: "sqlserver-roles", label: "sqlServerSecurity.serverRoles", connectionId, isExpanded: false, children: [] },
+      ],
+    };
+  }
+
   function withConnectionUtilityNodes(connectionId: string, children: TreeNode[], existingConnectionNode?: TreeNode): TreeNode[] {
     const nonUtilityChildren = connectionMetadataChildren(children);
     const userAdminNode = buildUserAdminNode(connectionId, existingConnectionNode);
@@ -2633,7 +2656,18 @@ export const useConnectionStore = defineStore("connection", () => {
     const damengRoleNode = buildDamengRoleNode(connectionId, existingConnectionNode);
     const damengJobAdminNode = buildDamengJobAdminNode(connectionId, existingConnectionNode);
     const xuguTablespacesNode = buildXuguTablespacesNode(connectionId, existingConnectionNode);
-    return [...nonUtilityChildren, buildOracleDatabaseLinksNode(connectionId, existingConnectionNode), buildDatabaseJobAdminNode(connectionId), userAdminNode, xuguUserAdminNode, damengUserNode, damengRoleNode, damengJobAdminNode, xuguTablespacesNode].filter(Boolean) as TreeNode[];
+    return [
+      ...nonUtilityChildren,
+      buildOracleDatabaseLinksNode(connectionId, existingConnectionNode),
+      buildDatabaseJobAdminNode(connectionId),
+      userAdminNode,
+      xuguUserAdminNode,
+      damengUserNode,
+      damengRoleNode,
+      damengJobAdminNode,
+      xuguTablespacesNode,
+      buildSqlServerSecurityNode(connectionId, existingConnectionNode),
+    ].filter(Boolean) as TreeNode[];
   }
 
   function withSavedSqlRoot(connectionId: string, children: TreeNode[], existingConnectionNode?: TreeNode): TreeNode[] {
@@ -7947,6 +7981,70 @@ export const useConnectionStore = defineStore("connection", () => {
     }
   }
 
+  function findSqlServerSecurityNode(connectionId: string): TreeNode | undefined {
+    return findConnectionNode(connectionId)?.children?.find((child) => child.type === "sqlserver-security");
+  }
+
+  function findSqlServerSecurityGroup(connectionId: string, kind: SqlServerSecurityKind): TreeNode | undefined {
+    return findSqlServerSecurityNode(connectionId)?.children?.find((child) => sqlServerSecurityGroupKind(child.type) === kind);
+  }
+
+  function replaceSqlServerPrincipalChildren(group: TreeNode, children?: TreeNode[]) {
+    const previous = group.children ?? [];
+    group.children = children ?? [];
+    group.objectCount = children?.length;
+
+    const ids = new Set(children?.map((child) => child.id));
+    const removed = new Set(previous.filter((child) => !ids.has(child.id)).map((child) => child.id));
+    if (!removed.size) return;
+    const keep = (id: string) => !removed.has(id);
+    const remaining = selectedTreeNodeIds.value.filter(keep);
+    if (remaining.length !== selectedTreeNodeIds.value.length) {
+      selectedTreeNodeIds.value = remaining;
+      if (!remaining.length) connectionMultiSelectActive.value = false;
+    }
+    if (selectedTreeNodeId.value && !keep(selectedTreeNodeId.value)) selectedTreeNodeId.value = remaining[0] ?? null;
+    if (treeSelectionAnchorId.value && !keep(treeSelectionAnchorId.value)) treeSelectionAnchorId.value = selectedTreeNodeId.value;
+  }
+
+  async function refreshSqlServerSecurityPrincipals(connectionId: string, kind: SqlServerSecurityKind): Promise<void> {
+    if (!supportsSqlServerSecurity(getConfig(connectionId))) return;
+    const findGroup = () => findSqlServerSecurityGroup(connectionId, kind) ?? null;
+    const group = findGroup();
+    if (!group) return;
+    if (!group.isExpanded || !connectedIds.value.has(connectionId)) {
+      cancelTreeNodeLoad(group.id);
+      replaceSqlServerPrincipalChildren(group);
+      return;
+    }
+
+    const load = beginTreeNodeLoad(group);
+    const current = () => group.isExpanded && load.targetNode(findGroup, (id) => connectedIds.value.has(id)) === group && supportsSqlServerSecurity(getConfig(connectionId));
+    try {
+      const principals = await listSqlServerPrincipals(connectionId, kind);
+      if (!current()) return;
+      replaceSqlServerPrincipalChildren(
+        group,
+        [...principals]
+          .sort((left, right) => compareSidebarNames(left.name, right.name))
+          .map((principal) => ({
+            id: `${group.id}:${principal.id}:${nodeIdPart(principal.name)}`,
+            type: kind === "login" ? "sqlserver-login" : "sqlserver-role",
+            label: principal.name,
+            connectionId,
+            sqlServerPrincipal: { id: principal.id, disabled: principal.disabled },
+          })),
+      );
+    } catch (error) {
+      if (!current()) return;
+      replaceSqlServerPrincipalChildren(group);
+      recordConnectionLostError(connectionId, error);
+      throw error;
+    } finally {
+      load.finish(findGroup);
+    }
+  }
+
   async function loadSqlServerLinkedServers(connectionId: string, options?: LoadTreeOptions) {
     const node = findNode(treeNodes.value, sqlServerLinkedRootId(connectionId));
     if (!node) return;
@@ -9719,6 +9817,16 @@ export const useConnectionStore = defineStore("connection", () => {
     if (options?.sidebarSearch) {
       return withSidebarSearchLoad(node.connectionId, () => loadTreeNodeChildren(node, { ...options, sidebarSearch: false }));
     }
+    const securityKind = sqlServerSecurityGroupKind(node.type);
+    if (securityKind || node.type === "sqlserver-security") {
+      const { connectionId } = node;
+      if (!connectionId || !supportsSqlServerSecurity(getConfig(connectionId))) return;
+      const target = securityKind ? findSqlServerSecurityGroup(connectionId, securityKind) : findSqlServerSecurityNode(connectionId);
+      if (!target || target.id !== node.id) return;
+      target.isExpanded = true;
+      if (securityKind) await refreshSqlServerSecurityPrincipals(connectionId, securityKind);
+      return;
+    }
     if (node.type === "connection" && node.connectionId) {
       const config = getConfig(node.connectionId);
       if (config?.db_type === "redis") {
@@ -9826,7 +9934,8 @@ export const useConnectionStore = defineStore("connection", () => {
     if (!node.children) return;
     for (const child of node.children) {
       if (!isCurrent()) return;
-      if (!expandedIds.has(child.id)) continue;
+      // Security keeps its live expansion state instead of replaying an older snapshot.
+      if (child.type === "sqlserver-security" || !expandedIds.has(child.id)) continue;
       await loadTreeNodeChildren(child, options);
       if (!isCurrent()) return;
       await restoreExpandedChildren(child, expandedIds, options, isCurrent);
@@ -9966,6 +10075,12 @@ export const useConnectionStore = defineStore("connection", () => {
   async function refreshTreeNode(node: TreeNode, options?: { skipObjectCacheInvalidation?: boolean; sidebarSearch?: boolean }): Promise<void> {
     if (options?.sidebarSearch) {
       return withSidebarSearchLoad(node.connectionId, () => refreshTreeNode(node, { ...options, sidebarSearch: false }));
+    }
+    const securityKind = sqlServerSecurityGroupKind(node.type);
+    if (node.connectionId && (securityKind || node.type === "sqlserver-security")) {
+      if (securityKind) await refreshSqlServerSecurityPrincipals(node.connectionId, securityKind);
+      else await Promise.all([refreshSqlServerSecurityPrincipals(node.connectionId, "login"), refreshSqlServerSecurityPrincipals(node.connectionId, "role")]);
+      return;
     }
     const exactTrigger = exactOracleTriggerNodeMetadata(node);
     if (exactTrigger && node.connectionId && node.database) {
@@ -13270,6 +13385,7 @@ export const useConnectionStore = defineStore("connection", () => {
     loadMongoCollections,
     loadSchemas,
     loadSqlServerDatabaseObjects,
+    refreshSqlServerSecurityPrincipals,
     loadSqlServerLinkedServers,
     loadSqlServerLinkedServerCatalogs,
     loadSqlServerLinkedServerSchemas,
@@ -13359,6 +13475,7 @@ export const useConnectionStore = defineStore("connection", () => {
     damengDumpSource,
     oracleDatapumpSource,
     sqlServerMaintenanceSource,
+    sqlServerSecuritySource,
     mongoImportSource,
     mongoImportCompleted,
     tableDataGenerateSource,

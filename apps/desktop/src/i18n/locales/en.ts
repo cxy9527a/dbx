@@ -13,6 +13,7 @@ import { mongodbDatabaseDumpEn as mongoDump } from "./mongodbDatabaseDump";
 import { damengDumpEn as damengDump } from "./damengDump";
 import { oracleDatapumpEn as oracleDatapump } from "./oracleDatapump";
 import { sqlServerMaintenanceEn as sqlServerMaintenance } from "./sqlServerMaintenance";
+import { sqlServerSecurityEn as sqlServerSecurity } from "./sqlServerSecurity";
 
 const consul = {
   ...consulUiMessages,
@@ -8901,6 +8902,7 @@ export default {
   damengDump,
   oracleDatapump,
   sqlServerMaintenance,
+  sqlServerSecurity,
   mongo: {
     documents: "{count} documents",
     addField: "Add Field",

@@ -7,11 +7,11 @@ const preserveMatchedSubtreeTypes = new Set(["connection", "database", "schema",
 // Synthetic connection utility entries (the isConnectionUtilityNode types in
 // connectionStore) are admin/navigation shortcuts, not schema objects. Their
 // labels are i18n keys that can never match a text query, so they never
-// self-match — but a few of them (oracle-db-links, group-tablespaces) are
-// groups whose children ARE real objects, so their children stay searchable
+// self-match — but utility groups can contain real objects or principals,
+// so their children stay searchable
 // and the group only survives through a child hit. saved-sql-root is exempt:
 // its saved queries are real searchable files rather than a shortcut.
-export const hiddenSearchNodeTypes = new Set<TreeNodeType>(["user-admin", "xugu-user-admin", "dameng-users", "dameng-roles", "dameng-job-admin", "database-job-admin", "group-tablespaces", "oracle-db-links"]);
+export const hiddenSearchNodeTypes = new Set<TreeNodeType>(["user-admin", "xugu-user-admin", "dameng-users", "dameng-roles", "dameng-job-admin", "database-job-admin", "group-tablespaces", "oracle-db-links", "sqlserver-security", "sqlserver-logins", "sqlserver-roles"]);
 
 function bestMatch(matchLabel: SidebarLabelMatcher, label: string, comment?: string | null, aliases?: readonly string[]) {
   let best = matchLabel(label);

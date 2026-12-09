@@ -13,6 +13,7 @@ import { mongodbDatabaseDumpZhCN as mongoDump } from "./mongodbDatabaseDump";
 import { damengDumpZhCN as damengDump } from "./damengDump";
 import { oracleDatapumpZhCN as oracleDatapump } from "./oracleDatapump";
 import { sqlServerMaintenanceZhCN as sqlServerMaintenance } from "./sqlServerMaintenance";
+import { sqlServerSecurityZhCN as sqlServerSecurity } from "./sqlServerSecurity";
 
 export default withEnglishFallback({
   postgresSequence,
@@ -8867,6 +8868,7 @@ export default withEnglishFallback({
   damengDump,
   oracleDatapump,
   sqlServerMaintenance,
+  sqlServerSecurity,
   mongo: {
     documents: "{count} 个文档",
     addField: "添加字段",

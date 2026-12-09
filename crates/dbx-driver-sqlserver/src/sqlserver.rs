@@ -37,9 +37,20 @@ enum SqlServerQueryTransport {
     Batch,
 }
 
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum SqlServerSecurityOutcome {
+    Applied,
+    Rejected { reason: String },
+    ServerError { code: u32 },
+    EncryptionRequired,
+    Unknown,
+}
+
 pub struct SqlServerClient {
     inner: SqlServerTdsClient,
     query_transport: SqlServerQueryTransport,
+    verified_encrypted_transport: bool,
     server_major_version: Option<u32>,
     /// Set when a result stream was abandoned mid-flight because the caller's
     /// row limit was reached. The connection still has unread TDS tokens on
@@ -48,10 +59,11 @@ pub struct SqlServerClient {
 }
 
 impl SqlServerClient {
-    fn new(inner: SqlServerTdsClient) -> Self {
+    fn new(inner: SqlServerTdsClient, verified_encrypted_transport: bool) -> Self {
         Self {
             inner,
             query_transport: SqlServerQueryTransport::Unknown,
+            verified_encrypted_transport,
             server_major_version: None,
             abandoned_after_row_limit: false,
         }
@@ -109,6 +121,35 @@ impl SqlServerClient {
         } else {
             self.inner.query(query, params).await
         }
+    }
+
+    /// Execute a generated security batch exactly once. This caller must discard the session.
+    pub async fn execute_security_batch(&mut self, sql: &str, sets_password: bool) -> SqlServerSecurityOutcome {
+        use SqlServerSecurityOutcome::{Applied, EncryptionRequired, ServerError, Unknown};
+        if sets_password && !self.verified_encrypted_transport {
+            return EncryptionRequired;
+        }
+        async {
+            let drain = async {
+                let mut stream = self.inner.simple_query(sql).await?;
+                let mut outcome = Unknown;
+                while let Some(item) = stream.try_next().await? {
+                    if let tiberius::QueryItem::Row(row) = item {
+                        if let Ok(Some(value)) = row.try_get::<i32, _>("dbx_security_result") {
+                            outcome = match value {
+                                0 => Applied,
+                                code if code > 0 => ServerError { code: code as u32 },
+                                _ => Unknown,
+                            };
+                        }
+                    }
+                }
+                Ok::<_, tiberius::error::Error>(outcome)
+            };
+            drain.await.unwrap_or(Unknown)
+        }
+        .with_subscriber(tracing::subscriber::NoSubscriber::default())
+        .await
     }
 
     /// Best-effort TDS ATTENTION to interrupt the in-flight batch. SQL Server
@@ -981,7 +1022,10 @@ async fn try_connect(
             Err(_) => return Err(format!("SQL Server handshake timed out ({}s)", timeout.as_secs())),
         };
 
-        return Ok(SqlServerClient::new(client));
+        return Ok(SqlServerClient::new(
+            client,
+            encryption == tiberius::EncryptionLevel::Required && verification.is_some(),
+        ));
     }
 }
 

@@ -91,7 +91,15 @@ export function getTreeNodeIconInfo(node: TreeNode): TreeNodeIconInfo | null {
     case "user-admin":
       return { icon: UsersRound, colorClass: "text-primary" };
     case "xugu-user-admin":
+    case "sqlserver-security":
       return { icon: ShieldCheck, colorClass: "text-primary" };
+    case "sqlserver-logins":
+    case "sqlserver-roles":
+      return { icon: node.isExpanded ? FolderOpen : FolderClosed, colorClass: "text-amber-500" };
+    case "sqlserver-login":
+      return { icon: Key, colorClass: node.sqlServerPrincipal?.disabled ? "text-muted-foreground" : "text-amber-500" };
+    case "sqlserver-role":
+      return { icon: UsersRound, colorClass: "text-primary" };
     case "dameng-users":
       return { icon: UsersRound, colorClass: "text-primary" };
     case "dameng-roles":
