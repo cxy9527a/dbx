@@ -817,6 +817,22 @@ test("keeps saved sidebar activation", () => {
   assert.equal(normalizeEditorSettings({ sidebarActivation: "invalid" } as any).sidebarActivation, "single");
 });
 
+test("defaults pinned sidebar objects to hidden and connection activation to a new query", () => {
+  assert.equal(DEFAULT_EDITOR_SETTINGS.sidebarShowPinnedObjects, false);
+  assert.equal(normalizeEditorSettings({}).sidebarShowPinnedObjects, false);
+  assert.equal(normalizeEditorSettings({ sidebarShowPinnedObjects: true }).sidebarShowPinnedObjects, true);
+  assert.equal(DEFAULT_EDITOR_SETTINGS.sidebarConnectionOpenAction, "new-query");
+  assert.equal(normalizeEditorSettings({}).sidebarConnectionOpenAction, "new-query");
+  assert.equal(normalizeEditorSettings({ sidebarConnectionOpenAction: "default-query" }).sidebarConnectionOpenAction, "default-query");
+  assert.equal(normalizeEditorSettings({ sidebarConnectionOpenAction: "invalid" } as any).sidebarConnectionOpenAction, "new-query");
+});
+
+test("migrates the retired connection-open toggle into the sidebar open action", () => {
+  assert.equal(normalizeEditorSettings({ openQueryOnConnectionOpen: true } as any).sidebarConnectionOpenAction, "default-query");
+  assert.equal(normalizeEditorSettings({ openQueryOnConnectionOpen: false } as any).sidebarConnectionOpenAction, "new-query");
+  assert.equal(normalizeEditorSettings({ openQueryOnConnectionOpen: true, sidebarConnectionOpenAction: "new-query" } as any).sidebarConnectionOpenAction, "new-query");
+});
+
 test("normalizes saved sidebar hidden table prefixes", () => {
   assert.deepEqual(DEFAULT_EDITOR_SETTINGS.sidebarHiddenTablePrefixes, []);
   assert.deepEqual(normalizeEditorSettings({ sidebarHiddenTablePrefixes: [" app_", "app_", "", "ods."] } as any).sidebarHiddenTablePrefixes, ["app_", "ods."]);

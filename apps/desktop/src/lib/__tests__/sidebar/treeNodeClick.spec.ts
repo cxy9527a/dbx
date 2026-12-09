@@ -4,6 +4,7 @@ import {
   copyNameForTreeNode,
   isDirectNavigationTreeNode,
   isRepeatableNavigationTreeNode,
+  normalizeSidebarConnectionOpenAction,
   normalizeSidebarTableDoubleClickAction,
   objectBrowserFilterForGroupNode,
   objectSourceKindForTreeNode,
@@ -295,22 +296,32 @@ describe("treeNodeClick", () => {
 
   it("opens the query page on activation only for sql-backed connection scopes", () => {
     for (const type of ["connection", "database", "schema", "mongo-db"] as const) {
-      expect(shouldOpenQueryOnTreeNodeActivation({ type, connectionId: "c1" }, "postgres", true), type).toBe(true);
+      expect(shouldOpenQueryOnTreeNodeActivation({ type, connectionId: "c1" }, "postgres"), type).toBe(true);
     }
-    expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection", connectionId: "c1" }, "mongodb", true)).toBe(true);
-    expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection", connectionId: "c1" }, "postgres", false)).toBe(false);
-    expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection" }, "postgres", true)).toBe(false);
+    expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection", connectionId: "c1" }, "mongodb")).toBe(true);
+    expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection" }, "postgres")).toBe(false);
   });
 
   it("keeps specialized workbench connections out of the query-on-activation path", () => {
     for (const dbType of ["nacos", "consul", "hbase", "zookeeper", "plugin", "mq", "mqtt", "meilisearch", "salesforce"] as const) {
-      expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection", connectionId: "c1" }, dbType, true), dbType).toBe(false);
-      expect(shouldOpenQueryOnTreeNodeActivation({ type: "database", connectionId: "c1" }, dbType, true), dbType).toBe(false);
+      expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection", connectionId: "c1" }, dbType), dbType).toBe(false);
+      expect(shouldOpenQueryOnTreeNodeActivation({ type: "database", connectionId: "c1" }, dbType), dbType).toBe(false);
     }
     // Object rows and connection-less nodes never hijack activation either.
-    expect(shouldOpenQueryOnTreeNodeActivation({ type: "table", connectionId: "c1" }, "postgres", true)).toBe(false);
-    expect(shouldOpenQueryOnTreeNodeActivation({ type: "nacos-namespace" }, "nacos", true)).toBe(false);
-    expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection" }, undefined, true)).toBe(false);
+    expect(shouldOpenQueryOnTreeNodeActivation({ type: "table", connectionId: "c1" }, "postgres")).toBe(false);
+    expect(shouldOpenQueryOnTreeNodeActivation({ type: "nacos-namespace" }, "nacos")).toBe(false);
+    expect(shouldOpenQueryOnTreeNodeActivation({ type: "connection" }, undefined)).toBe(false);
+  });
+
+  it("normalizes the sidebar connection open action and its legacy boolean", () => {
+    expect(normalizeSidebarConnectionOpenAction("default-query")).toBe("default-query");
+    expect(normalizeSidebarConnectionOpenAction("new-query")).toBe("new-query");
+    expect(normalizeSidebarConnectionOpenAction(undefined, true)).toBe("default-query");
+    expect(normalizeSidebarConnectionOpenAction(undefined, false)).toBe("new-query");
+    expect(normalizeSidebarConnectionOpenAction("new-query", true)).toBe("new-query");
+    for (const invalid of ["open", "", 0, 1, null, {}]) {
+      expect(normalizeSidebarConnectionOpenAction(invalid)).toBe("new-query");
+    }
   });
 
   it("normalizes the sidebar table double-click action and its legacy boolean", () => {

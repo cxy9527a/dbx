@@ -3,13 +3,14 @@
 import { createApp, defineComponent, h, nextTick, type App } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia } from "pinia";
-import { DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, type DesktopSettings } from "@/stores/settingsStore";
+import { DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, type DesktopSettings, type EditorSettings } from "@/stores/settingsStore";
 
 const hoisted = vi.hoisted(() => ({
   shortcuts: {} as Record<string, string>,
   desktop: null as DesktopSettings | null,
   closes: [] as boolean[],
   updateDesktopCalls: [] as Array<Partial<DesktopSettings>>,
+  editorUpdates: [] as Array<Partial<EditorSettings>>,
 }));
 
 vi.mock("vue-i18n", async () => {
@@ -99,7 +100,9 @@ vi.mock("@/stores/settingsStore", async (importOriginal) => {
     initAiConfigs: vi.fn(async () => undefined),
     initDesktopSettings: vi.fn(async () => undefined),
     updateEditorSettingsAndPersist: vi.fn(async () => undefined),
-    updateEditorSettings: vi.fn(),
+    updateEditorSettings: vi.fn((partial: Partial<EditorSettings>) => {
+      hoisted.editorUpdates.push(partial);
+    }),
     persistEditorSettings: vi.fn(async () => undefined),
     updateDesktopSettings: vi.fn(async (partial: Partial<DesktopSettings>) => {
       hoisted.updateDesktopCalls.push(partial);
@@ -199,6 +202,7 @@ beforeEach(() => {
   hoisted.desktop = { ...DEFAULT_DESKTOP_SETTINGS };
   hoisted.closes = [];
   hoisted.updateDesktopCalls = [];
+  hoisted.editorUpdates = [];
 });
 
 function desktop(): DesktopSettings {
@@ -238,5 +242,23 @@ describe("sidebar table page size settings", { timeout: 30_000 }, () => {
 
     expect(desktop().sidebar_table_page_size).toBe(DEFAULT_DESKTOP_SETTINGS.sidebar_table_page_size);
     expect(hoisted.closes).toEqual([false]);
+  });
+
+  it("shows the pinned-object switch and connection open action in Navigation", async () => {
+    const host = await mountNavigationTab();
+    const pinnedSwitch = host.querySelector<HTMLButtonElement>("#sidebar-show-pinned-objects");
+    const openAction = host.querySelector<HTMLElement>("#sidebar-connection-open-action");
+
+    expect(pinnedSwitch).not.toBeNull();
+    expect(pinnedSwitch!.getAttribute("data-state")).toBe("unchecked");
+    expect(openAction?.textContent).toContain("settings.sidebarConnectionOpenActionNewQuery");
+    expect(host.querySelector("#editor-open-query-on-connection")).toBeNull();
+
+    pinnedSwitch!.click();
+    await flushAsyncUpdates();
+    button(host, "settings.apply").click();
+    await flushAsyncUpdates();
+
+    expect(hoisted.editorUpdates.at(-1)).toMatchObject({ sidebarShowPinnedObjects: true });
   });
 });

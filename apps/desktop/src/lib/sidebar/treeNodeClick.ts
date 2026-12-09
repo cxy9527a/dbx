@@ -22,6 +22,13 @@ export type TreeNodeRowDoubleClickAction =
   | "none";
 export type SidebarSelectionCopyAction = "copy-name" | "none";
 export type SidebarActivation = "single" | "double";
+export type SidebarConnectionOpenAction = "default-query" | "new-query";
+
+export function normalizeSidebarConnectionOpenAction(value: unknown, legacyValue?: unknown): SidebarConnectionOpenAction {
+  if (value === "default-query" || value === "new-query") return value;
+  if (legacyValue === true) return "default-query";
+  return "new-query";
+}
 
 /**
  * Sidebar table double-click preference:
@@ -117,8 +124,8 @@ const queryOnActivationNodeTypes = new Set<TreeNodeType>(["connection", "databas
  * `supportsConnectionQueryActions` gate the context menu applies to its
  * "New Query" entry.
  */
-export function shouldOpenQueryOnTreeNodeActivation(node: Pick<TreeNode, "type" | "connectionId">, dbType: DatabaseType | undefined, enabled: boolean): boolean {
-  return enabled && !!node.connectionId && queryOnActivationNodeTypes.has(node.type) && supportsConnectionQueryActions(dbType);
+export function shouldOpenQueryOnTreeNodeActivation(node: Pick<TreeNode, "type" | "connectionId">, dbType: DatabaseType | undefined): boolean {
+  return !!node.connectionId && queryOnActivationNodeTypes.has(node.type) && supportsConnectionQueryActions(dbType);
 }
 const sourceNodeTypes = new Set<TreeNodeType>(["materialized_view", "procedure", "function", "trigger", "event", "sequence", "synonym", "job", "package", "package-body", "type", "type-body"]);
 const savedSqlNodeTypes = new Set<TreeNodeType>(["saved-sql-file"]);

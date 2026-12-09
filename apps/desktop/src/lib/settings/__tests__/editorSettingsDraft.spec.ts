@@ -78,6 +78,15 @@ describe("EDITOR_SETTINGS_DRAFT_KEYS", () => {
     expect(editorSettingsPatchFromDraft(base, draft)).toEqual({ sidebarAutoExpandOnDatabaseActivation: false });
   });
 
+  it("tracks pinned object visibility and the connection open action in the draft", () => {
+    const base = editorSettingsDraftFromSettings(makeSettings({ sidebarShowPinnedObjects: false, sidebarConnectionOpenAction: "new-query" }));
+    const draft = editorSettingsDraftFromSettings(makeSettings({ sidebarShowPinnedObjects: true, sidebarConnectionOpenAction: "default-query" }));
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("sidebarShowPinnedObjects");
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("sidebarConnectionOpenAction");
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).not.toContain("openQueryOnConnectionOpen");
+    expect(editorSettingsPatchFromDraft(draft, base)).toEqual({ sidebarShowPinnedObjects: true, sidebarConnectionOpenAction: "default-query" });
+  });
+
   it("includes showLineNumbers", () => {
     expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("showLineNumbers");
   });

@@ -1504,7 +1504,7 @@ function runRowClickAction(clickDetail: number) {
   // above so "double" activation keeps single clicks inert, and it must not
   // return early: the native row action (expand, browse objects) still runs.
   if (shouldOpenQueryOnActivation(node)) {
-    void newQuery({ reuseQueryTabByScope: true });
+    void newQuery({ reuseQueryTabByScope: settingsStore.editorSettings.sidebarConnectionOpenAction === "default-query" });
   }
   if (action === "open-data") {
     scheduleOpenData(node);
@@ -2017,7 +2017,7 @@ function onDoubleClick(event: MouseEvent) {
   // keep its native gestures (for example the connection database browser).
   if (settingsStore.editorSettings.sidebarActivation === "double" && shouldOpenQueryOnActivation(activeNode.value)) {
     beginNavigationRequest();
-    void newQuery({ reuseQueryTabByScope: true });
+    void newQuery({ reuseQueryTabByScope: settingsStore.editorSettings.sidebarConnectionOpenAction === "default-query" });
   }
   if (dataTabOpenModeFromTreeClick(activeNode.value.type, event, settingsStore.editorSettings.shortcuts.openDataInNewTab) === "new-tab") return;
   const tableDoubleClickPolicy = sidebarTablePointerDoubleClickPolicy(settingsStore.editorSettings.sidebarTableDoubleClickAction, canOpenStructureEditor.value);
@@ -2573,7 +2573,7 @@ function openDataInNewTabImmediately(node: TreeNode = activeNode.value) {
 function shouldOpenQueryOnActivation(node: TreeNode): boolean {
   // The db-type gate matches the context menu's "New Query" entry, so
   // specialized workbench connections keep their dedicated surfaces.
-  return shouldOpenQueryOnTreeNodeActivation(node, currentDatabaseType(), settingsStore.editorSettings.openQueryOnConnectionOpen);
+  return shouldOpenQueryOnTreeNodeActivation(node, currentDatabaseType());
 }
 
 async function newQuery(options: { reuseQueryTabByScope?: boolean } = {}) {

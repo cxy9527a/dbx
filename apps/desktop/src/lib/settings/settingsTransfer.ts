@@ -199,7 +199,6 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "savedSqlOpenTargetMode",
     "aiSqlApplyTargetMode",
     "prefillNewQueryWithSelect",
-    "openQueryOnConnectionOpen",
     "generateSqlIncludeDatabaseName",
     "generateSqlQuoteIdentifiers",
     "formatSqlOnSqlFileSave",
@@ -224,6 +223,8 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "tabDoubleClickAction",
     "tabGroupRows",
     "sidebarActivation",
+    "sidebarShowPinnedObjects",
+    "sidebarConnectionOpenAction",
     "sidebarColumnDoubleClickAction",
     "sidebarObjectDisplay",
     "sidebarSimpleHideIndexes",
@@ -808,6 +809,9 @@ export function parseSettingsTransferFile(text: string, options: SettingsTransfe
   // the strict whitelist so exports from older builds keep importing.
   if (isPlainObject(editor) && !("sidebarTableDoubleClickAction" in editor) && typeof editor.sidebarTableClickNavigation === "boolean") {
     editor.sidebarTableDoubleClickAction = editor.sidebarTableClickNavigation ? "new-tab" : "default";
+  }
+  if (isPlainObject(editor) && !("sidebarConnectionOpenAction" in editor) && typeof editor.openQueryOnConnectionOpen === "boolean") {
+    editor.sidebarConnectionOpenAction = editor.openQueryOnConnectionOpen ? "default-query" : "new-query";
   }
 
   const editorObject = isPlainObject(editor) ? editor : {};

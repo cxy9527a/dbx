@@ -62,6 +62,7 @@ const queryStore = {
   openDamengJobAdmin: vi.fn(),
   openDatabaseJobAdmin: vi.fn(),
   openObjectBrowser: vi.fn(() => "object-browser-tab"),
+  openDefaultQuery: vi.fn(),
 };
 
 const toast = vi.fn();
@@ -69,6 +70,7 @@ const toast = vi.fn();
 const settingsStore = {
   editorSettings: {
     sidebarActivation: "single" as "single" | "double",
+    sidebarConnectionOpenAction: "new-query" as "default-query" | "new-query",
     sidebarBrowseObjectsOnDatabaseActivation: false,
     sidebarAutoExpandOnDatabaseActivation: false,
     sidebarTableDoubleClickAction: "default",
@@ -126,6 +128,7 @@ afterEach(() => {
   connectionStore.connectedIds.clear();
   queryStore.tabs = [];
   settingsStore.editorSettings.sidebarActivation = "single";
+  settingsStore.editorSettings.sidebarConnectionOpenAction = "new-query";
   settingsStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation = false;
   settingsStore.editorSettings.sidebarAutoExpandOnDatabaseActivation = false;
   settingsStore.editorSettings.sidebarTableDoubleClickAction = "default";
@@ -454,22 +457,51 @@ describe("SidebarTreeRuntimeHost expansion", () => {
     await nextTick();
 
     // A browser double click emits click(1), click(2), then dblclick. Only the
-    // first event activates a database in single-click mode.
+    // first event activates a database in single-click mode. Activation opens
+    // the query tab, object browser, and tree expansion against one connection.
     host.value!.handleRowClick(searchedDatabase!, 1);
-    await vi.waitFor(() => expect(connectionStore.ensureConnected).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(connectionStore.ensureConnected).toHaveBeenCalledTimes(3));
     host.value!.handleRowClick(searchedDatabase!, 2);
     host.value!.handleRowDoubleClick(searchedDatabase!, new MouseEvent("dblclick", { detail: 2 }));
 
     expect(connectionStore.loadTables).toHaveBeenCalledOnce();
-    expect(connectionStore.ensureConnected).toHaveBeenCalledTimes(2);
+    expect(connectionStore.ensureConnected).toHaveBeenCalledTimes(3);
 
     resolveConnection();
     // Reading the cancellation proves the original request still owns its
     // completion; a stale request returns before classifying the failure.
     await vi.waitFor(() => expect(cancellationHandled).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(queryStore.openObjectBrowser).toHaveBeenCalledOnce());
+    expect(queryStore.createTab).toHaveBeenCalledWith("mysql", "inventory", undefined, "query", undefined, undefined, undefined, { schemaQualifiesSql: true });
     expect(queryStore.openObjectBrowser).toHaveBeenCalledWith("mysql", "inventory", undefined, undefined, undefined, false, undefined, undefined);
     expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("opens the default SQL library file when the connection open action selects it", async () => {
+    settingsStore.editorSettings.sidebarConnectionOpenAction = "default-query";
+    const database: TreeNode = {
+      id: "mysql:inventory",
+      label: "inventory",
+      type: "database",
+      connectionId: "mysql",
+      database: "inventory",
+      isExpanded: true,
+      children: [],
+    };
+    connectionStore.treeNodes = [database];
+
+    const host = ref<InstanceType<typeof SidebarTreeRuntimeHost> | null>(null);
+    const app = createApp(defineComponent({ setup: () => () => h(SidebarTreeRuntimeHost, { ref: host, node: database, depth: 0 }) }));
+    mountedApps.push(app);
+    const container = document.createElement("div");
+    document.body.append(container);
+    app.use(i18n);
+    app.mount(container);
+
+    host.value!.handleRowClick(database, 1);
+
+    await vi.waitFor(() => expect(queryStore.openDefaultQuery).toHaveBeenCalledWith({ connectionId: "mysql", database: "inventory", catalog: undefined }));
+    expect(queryStore.createTab).not.toHaveBeenCalled();
   });
 
   it("activates the owning connection when a cached node toggles locally", async () => {

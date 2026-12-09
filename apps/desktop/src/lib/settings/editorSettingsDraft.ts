@@ -1,4 +1,5 @@
 import { normalizeSidebarHoverDelay } from "@/lib/sidebar/sidebarHoverSettings";
+import { normalizeSidebarConnectionOpenAction } from "@/lib/sidebar/treeNodeClick";
 import { normalizeCompletionAutoActivationDelay, normalizeConnectionTabTitleFormat, normalizeTabDoubleClickAction, type EditorSettings } from "@/stores/settingsStore";
 import { normalizeBackgroundImageSettings } from "@/lib/app/appBackgroundImage";
 import { normalizeResultPageSize } from "@/lib/dataGrid/paginationPageSize";
@@ -131,6 +132,8 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "shortcuts",
   "sqlFormatter",
   "sidebarActivation",
+  "sidebarShowPinnedObjects",
+  "sidebarConnectionOpenAction",
   "sidebarColumnDoubleClickAction",
   "sidebarObjectDisplay",
   "sidebarSimpleHideIndexes",
@@ -154,7 +157,6 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "openDataTabsNextToActive",
   "openTablesInDetachedWindow",
   "prefillNewQueryWithSelect",
-  "openQueryOnConnectionOpen",
   "generateSqlIncludeDatabaseName",
   "generateSqlQuoteIdentifiers",
   "formatSqlOnSqlFileSave",
@@ -256,6 +258,7 @@ export function normalizeCompletionAutoActivationDelayDraft(value: unknown): num
 
 function normalizedDraftValue(key: EditorSettingsDraftKey, value: unknown): unknown {
   if (key === "sidebarHoverDelay") return normalizeSidebarHoverDelay(value);
+  if (key === "sidebarConnectionOpenAction") return normalizeSidebarConnectionOpenAction(value);
   if (key === "completionAutoActivationDelayMs") return normalizeCompletionAutoActivationDelayDraft(value);
   if (key === "pageSize" || key === "tableOpenPageSize") return normalizeTableOpenPageSizeDraft(value);
   if (key === "queryResultMaxRows") return normalizeQueryResultMaxRowsDraft(value);

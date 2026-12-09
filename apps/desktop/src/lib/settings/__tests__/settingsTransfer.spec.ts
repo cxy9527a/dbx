@@ -57,6 +57,25 @@ describe("settingsTransfer", () => {
     expect(parseSettingsTransferFile(fileWith({ sidebarTableDoubleClickAction: true })).ok).toBe(false);
   });
 
+  it("round-trips pinned object visibility and the sidebar connection open action", () => {
+    const result = parseSettingsTransferFile(serializeSettingsTransfer({ ...DEFAULT_EDITOR_SETTINGS, sidebarShowPinnedObjects: true, sidebarConnectionOpenAction: "default-query" }));
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.editorSettings).toMatchObject({ sidebarShowPinnedObjects: true, sidebarConnectionOpenAction: "default-query" });
+    expect(transferCategoryForKey("sidebarShowPinnedObjects")).toBe("navigation");
+    expect(transferCategoryForKey("sidebarConnectionOpenAction")).toBe("navigation");
+    expect(parseSettingsTransferFile(fileWith({ sidebarShowPinnedObjects: "true" })).ok).toBe(false);
+    expect(parseSettingsTransferFile(fileWith({ sidebarConnectionOpenAction: "open" })).ok).toBe(false);
+  });
+
+  it("migrates the retired connection-open toggle in settings transfers", () => {
+    const legacyTrue = parseSettingsTransferFile(fileWith({ openQueryOnConnectionOpen: true, fontSize: 14 }));
+    expect(legacyTrue.ok).toBe(true);
+    if (legacyTrue.ok) expect(legacyTrue.value.editorSettings.sidebarConnectionOpenAction).toBe("default-query");
+    const legacyFalse = parseSettingsTransferFile(fileWith({ openQueryOnConnectionOpen: false, fontSize: 14 }));
+    expect(legacyFalse.ok).toBe(true);
+    if (legacyFalse.ok) expect(legacyFalse.value.editorSettings.sidebarConnectionOpenAction).toBe("new-query");
+  });
+
   it("round-trips sidebar hover preferences in navigation and rejects invalid values", () => {
     const result = parseSettingsTransferFile(serializeSettingsTransfer({ ...DEFAULT_EDITOR_SETTINGS, sidebarHoverEnabled: false, sidebarHoverDelay: 750 }));
     expect(result.ok).toBe(true);
