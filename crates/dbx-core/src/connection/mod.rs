@@ -3466,6 +3466,7 @@ impl AppState {
             None,
             AgentSessionRole::Workload,
             Some(attempt),
+            false,
         )
         .await
     }
@@ -3825,11 +3826,31 @@ impl AppState {
             client_session_id,
             session_role,
             connection_attempt,
+            false,
         )
         .await
         .map(|receipt| receipt.pool_key)
     }
 
+    pub(crate) async fn get_or_create_sqlserver_security_pool(
+        &self,
+        connection_id: &str,
+        client_session_id: &str,
+    ) -> Result<String, String> {
+        self.get_or_create_pool_for_session_inner_with_receipt(
+            connection_id,
+            Some("master"),
+            None,
+            Some(client_session_id),
+            AgentSessionRole::Workload,
+            None,
+            true,
+        )
+        .await
+        .map(|receipt| receipt.pool_key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn get_or_create_pool_for_session_inner_with_receipt(
         &self,
         connection_id: &str,
@@ -3838,11 +3859,17 @@ impl AppState {
         client_session_id: Option<&str>,
         session_role: AgentSessionRole,
         connection_attempt: Option<u64>,
+        sqlserver_security_session: bool,
     ) -> Result<ConnectionPoolReceipt, String> {
         let config = {
             let configs = self.configs.read().await;
             configs.get(connection_id).ok_or("Connection config not found")?.clone()
         };
+        if sqlserver_security_session
+            && (config.read_only || config.db_type != DatabaseType::SqlServer || sqlserver_uses_legacy_driver(&config))
+        {
+            return Err("SQL Server security requires a writable native connection.".into());
+        }
         let observation_started = Instant::now();
         self.validate_connection_runtime_options(&config)?;
         let validate_existing_pool = should_validate_existing_pool_before_reuse(config.db_type);
@@ -4147,6 +4174,12 @@ impl AppState {
                 )?;
                 db::clickhouse_driver::test_connection(&client, connect_timeout).await?;
                 PoolKind::ClickHouse(client)
+            }
+            DatabaseType::SqlServer if sqlserver_security_session => {
+                // An init script could commit before the security transaction starts.
+                let mut config = db_config.clone();
+                config.init_script = None;
+                self.connect_sqlserver_pool(&config, &host, port, connect_timeout).await?
             }
             DatabaseType::SqlServer => self.connect_sqlserver_pool(&db_config, &host, port, connect_timeout).await?,
             DatabaseType::Elasticsearch => {

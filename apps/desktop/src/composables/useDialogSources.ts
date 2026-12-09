@@ -10,6 +10,7 @@ import { hasSidebarLayoutEntries } from "@/lib/sidebar/sidebarLayout";
 import type { ConnectionConfigBundle } from "@/lib/connection/connectionConfigTransfer";
 import type { ConnectionConfig, DatabaseType, SidebarLayout } from "@/types/database";
 import type { ConnectionListSortMode } from "@/lib/sidebar/connectionListSort";
+import type { SqlServerSecuritySource } from "@/lib/database/sqlServerSecurity";
 
 const showTransferDialog = ref(false);
 const transferTaskId = ref<string | null>(null);
@@ -34,6 +35,7 @@ const showOracleDatapumpDialog = ref(false);
 const oracleDatapumpPrefillConnectionId = ref("");
 const oracleDatapumpPrefillDatabase = ref("");
 const oracleDatapumpMode = ref<"export" | "import">("export");
+const sqlServerSecurity = ref<SqlServerSecuritySource | null>(null);
 const showTableDataGenerateDialog = ref(false);
 const tableDataGenerateSessionId = ref<string | null>(null);
 const showFieldLineageDialog = ref(false);
@@ -393,6 +395,14 @@ export function useDialogSources() {
         connectionStore.oracleDatapumpSource = null;
       },
     );
+    watch(
+      () => connectionStore.sqlServerSecuritySource,
+      (source) => {
+        if (!source) return;
+        sqlServerSecurity.value ??= source;
+        connectionStore.sqlServerSecuritySource = null;
+      },
+    );
 
     watch(
       () => connectionStore.tableDataGenerateSource,
@@ -686,6 +696,7 @@ export function useDialogSources() {
     damengDumpPrefillConnectionId,
     damengDumpPrefillDatabase,
     damengDumpMode,
+    sqlServerSecurity,
     showTableDataGenerateDialog,
     tableDataGenerateSessionId,
     showFieldLineageDialog,

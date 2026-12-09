@@ -1,6 +1,7 @@
 import type { FlatTreeNode } from "@/composables/useFlatTree";
 import type { DatabaseType, TreeNode } from "@/types/database";
 import { canTreeNodeShowExpander } from "@/lib/sidebar/sidebarTreeItemLayout";
+import { sqlServerSecurityGroupKind } from "@/lib/sidebar/treeNodeGroup";
 import { customTypeCapabilities, supportsOracleTypeAttributeExpansion } from "@/lib/database/databaseObjectCapabilities";
 
 export type SidebarTreeArrowAction = { kind: "select"; nodeId: string } | { kind: "toggle"; nodeId: string; expanded: boolean } | { kind: "none" };
@@ -33,7 +34,7 @@ export function sidebarTreeArrowAction(rows: readonly FlatTreeNode[], currentNod
     return { kind: "none" };
   }
   if (key === "ArrowLeft") {
-    if (node.isExpanded && node.children?.length) return { kind: "toggle", nodeId: node.id, expanded: false };
+    if (node.isExpanded && (node.children?.length || sqlServerSecurityGroupKind(node.type))) return { kind: "toggle", nodeId: node.id, expanded: false };
     for (let index = currentIndex - 1; index >= 0; index -= 1) {
       if (rows[index]!.depth < current.depth) return { kind: "select", nodeId: rows[index]!.id };
     }
