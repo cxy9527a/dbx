@@ -306,6 +306,7 @@ export const saveDocsAnnotations = forward("saveDocsAnnotations");
 export const exportDocsHtml = forward("exportDocsHtml");
 
 // Query
+export const applySqlServerSecurity = forward("applySqlServerSecurity", false);
 export const executeQuery = forward("executeQuery");
 export const executeConditionalUpdate = forward("executeConditionalUpdate");
 export const executeMulti = forward("executeMulti");

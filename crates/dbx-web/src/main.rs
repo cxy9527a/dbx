@@ -921,6 +921,7 @@ async fn serve() -> Result<(), String> {
         // Query
         .merge(routes::pl_debug::router())
         .route("/query/execute", post(routes::query::execute_query))
+        .route("/query/sqlserver-security", post(routes::query::apply_sqlserver_security))
         .route("/query/execute-conditional-update", post(routes::query::execute_conditional_update))
         .route("/query/execute-multi", post(routes::query::execute_multi))
         .route("/query/execute-batch", post(routes::query::execute_batch))

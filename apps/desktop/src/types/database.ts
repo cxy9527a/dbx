@@ -2184,6 +2184,11 @@ export type TreeNodeType =
   | "linked-server"
   | "linked-server-catalog"
   | "linked-server-schema"
+  | "sqlserver-security"
+  | "sqlserver-logins"
+  | "sqlserver-roles"
+  | "sqlserver-login"
+  | "sqlserver-role"
   | "schema"
   | "table"
   | "view"
@@ -2323,6 +2328,7 @@ export interface TreeNode {
   linkedServer?: string;
   linkedCatalog?: string;
   linkedSchema?: string;
+  sqlServerPrincipal?: { id: number; disabled: boolean };
   mqTenant?: string;
   mqInitialTab?: "topics";
   nacosNamespace?: string;

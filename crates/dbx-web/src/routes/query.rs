@@ -10,7 +10,27 @@ use tokio::sync::oneshot;
 
 use crate::error::AppError;
 use crate::state::WebState;
+use dbx_core::admin::sqlserver_security::{self, SqlServerSecurityOutcome, SqlServerSecurityRequest};
 use dbx_core::query_cancel::RunningTaskMetadata;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplySqlServerSecurityRequest {
+    connection_id: String,
+    request: SqlServerSecurityRequest,
+}
+
+pub async fn apply_sqlserver_security(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    body: Result<Json<ApplySqlServerSecurityRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<SqlServerSecurityOutcome>, AppError> {
+    if super::mcp_policy::is_mcp_request(&headers) {
+        return Err(AppError::forbidden("SQL Server instance security changes are unavailable to MCP."));
+    }
+    let Json(body) = body.map_err(|_| AppError::bad_request("Invalid SQL Server security request."))?;
+    Ok(Json(sqlserver_security::apply_sqlserver_security(&state.app, &body.connection_id, body.request).await))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1821,6 +1841,22 @@ mod tests {
         assert_eq!(envelope["code"], "DBX-LEGACY-0001");
         assert_eq!(state.app.storage.type_execution_terminal(&binding).await.unwrap(), Some(false));
         assert!(state.app.running_queries.diagnostics().active_execution_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlserver_security_rejects_mcp_before_connection_lookup() {
+        let (state, _dir) = test_web_state().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-dbx-mcp-request", HeaderValue::from_static("1"));
+        let body = serde_json::from_value(serde_json::json!({
+            "connectionId": "not-present", "request": {"kind": "dropLogin", "name": "retired", "principalId": 50}
+        }))
+        .unwrap();
+        let error = apply_sqlserver_security(AxumState(state), headers, Ok(Json(body)))
+            .await
+            .err()
+            .expect("MCP request should be rejected");
+        assert_eq!(error.status, axum::http::StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

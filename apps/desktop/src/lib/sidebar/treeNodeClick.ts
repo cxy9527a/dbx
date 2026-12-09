@@ -1,9 +1,10 @@
 import type { DatabaseType, ObjectBrowserFilter, ObjectSourceKind, PackageMemberFocus, TreeNode, TreeNodeType } from "@/types/database";
 import { customTypeCapabilities, supportsTypeObjectSource } from "@/lib/database/databaseObjectCapabilities";
 import { supportsConnectionQueryActions } from "@/lib/database/databaseFeatureSupport";
+import type { SqlServerSecurityKind } from "@/lib/database/sqlServerSecurity";
 import { matchesShortcut, type ShortcutLikeEvent } from "@/lib/editor/keyboardShortcuts";
 
-export type TreeNodeRowAction = "open-data" | "open-source" | "open-extension-details" | "open-event-trigger-details" | "open-saved-sql" | "open-object-browser" | "open-object-browser-and-expand" | "locate-column" | "toggle" | "none";
+export type TreeNodeRowAction = "open-data" | "open-source" | "open-extension-details" | "open-event-trigger-details" | "open-saved-sql" | "open-object-browser" | "open-object-browser-and-expand" | "open-sqlserver-principal-properties" | "locate-column" | "toggle" | "none";
 export type TreeNodeRowDoubleClickAction =
   | "open-data"
   | "activate-data"
@@ -16,6 +17,7 @@ export type TreeNodeRowDoubleClickAction =
   | "open-saved-sql"
   | "locate-column"
   | "open-structure-editor"
+  | "open-sqlserver-principal-properties"
   | "toggle"
   | "none";
 export type SidebarSelectionCopyAction = "copy-name" | "none";
@@ -200,8 +202,14 @@ function canOpenTreeNodeSource(type: TreeNodeType, dbType?: DatabaseType): boole
   return true;
 }
 
+export function sqlServerSecurityPrincipalKind(type: TreeNodeType): SqlServerSecurityKind | undefined {
+  if (type === "sqlserver-login") return "login";
+  if (type === "sqlserver-role") return "role";
+}
+
 export function treeNodeRowAction(type: TreeNodeType, canExpand: boolean, activation: SidebarActivation = "single", dbType?: DatabaseType, browseObjectsOnDatabaseActivation = false, canOpenObjectBrowser = false, autoExpandOnDatabaseActivation = true): TreeNodeRowAction {
   if (!shouldActivateTreeNodeOnSingleClick(type, activation)) return "none";
+  if (sqlServerSecurityPrincipalKind(type)) return "open-sqlserver-principal-properties";
   if (canOpenObjectBrowser && shouldBrowseObjectsOnDatabaseActivation(type, browseObjectsOnDatabaseActivation)) {
     return canExpand && autoExpandOnDatabaseActivation ? "open-object-browser-and-expand" : "open-object-browser";
   }
@@ -249,6 +257,7 @@ export function treeNodeRowDoubleClickAction(
   // responsible for locating a column in the data grid.
   if (type === "column" || type === "index") return "open-structure-editor";
   if (activation === "double") {
+    if (sqlServerSecurityPrincipalKind(type)) return "open-sqlserver-principal-properties";
     if (canOpenObjectBrowser && shouldBrowseObjectsOnDatabaseActivation(type, browseObjectsOnDatabaseActivation)) {
       return canExpand && autoExpandOnDatabaseActivation ? "open-object-browser-and-expand" : "open-object-browser";
     }

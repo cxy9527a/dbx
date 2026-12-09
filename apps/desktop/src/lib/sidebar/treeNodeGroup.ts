@@ -1,4 +1,14 @@
 import type { TreeNodeType } from "@/types/database";
+import type { SqlServerSecurityKind } from "@/lib/database/sqlServerSecurity";
+
+export function sqlServerSecurityGroupKind(type: TreeNodeType): SqlServerSecurityKind | undefined {
+  if (type === "sqlserver-logins") return "login";
+  if (type === "sqlserver-roles") return "role";
+}
+
+export function isSqlServerSecurityFolderType(type: TreeNodeType): boolean {
+  return type === "sqlserver-security" || sqlServerSecurityGroupKind(type) !== undefined;
+}
 
 const treeGroupNodeTypes = new Set<TreeNodeType>([
   "oracle-db-links",

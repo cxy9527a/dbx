@@ -51,6 +51,8 @@ import { useToast } from "@/composables/useToast";
 import ConnectionBadgeIcon from "@/components/icons/ConnectionBadgeIcon.vue";
 import ConnectionIcon from "@/components/icons/ConnectionIcon.vue";
 import { sidebarTreeIconSize } from "@/lib/sidebar/connectionBadge";
+import { sqlServerSecurityGroupKind } from "@/lib/sidebar/treeNodeGroup";
+import { getTreeNodeIconInfo } from "@/lib/sidebar/treeNodeIcon";
 import ConnectionErrorIndicator from "@/components/connection/ConnectionErrorIndicator.vue";
 import ConnectionDetailContent from "@/components/connection/ConnectionDetailContent.vue";
 import ReadOnlySessionControl from "@/components/connection/ReadOnlySessionControl.vue";
@@ -244,11 +246,12 @@ const stopPasteHandlerRegistration = watch(
 
 const activeNode = shallowRef<TreeNode>(props.node);
 
-const isDisabledTrigger = computed(() => {
+const disabledIndicator = computed(() => {
   const current = activeNode.value;
-  if (current.type !== "trigger") return false;
+  if (current.type === "sqlserver-login" && props.node.sqlServerPrincipal?.disabled === true) return "sqlserver-login";
+  if (current.type !== "trigger") return;
   const meta = (props.node.meta as TriggerInfo | undefined) ?? (current.meta as TriggerInfo | undefined);
-  return meta?.enabled === false;
+  if (meta?.enabled === false) return "trigger";
 });
 
 const showProductionBadge = computed(() => {
@@ -300,6 +303,12 @@ function getIconInfo(node: TreeNode): { icon: any; colorClass: string } | null {
       return { icon: Database, colorClass: "text-yellow-500" };
     case "linked-server-schema":
       return { icon: FolderOpen, colorClass: "text-sky-400" };
+    case "sqlserver-security":
+    case "sqlserver-logins":
+    case "sqlserver-roles":
+    case "sqlserver-login":
+    case "sqlserver-role":
+      return getTreeNodeIconInfo(node);
     case "schema": {
       const databaseType = node.connectionId ? effectiveDatabaseTypeForConnection(connectionStore.getConfig(node.connectionId)) : undefined;
       if (isXuguPublicSynonymTreeNode(databaseType, node.type, node.schema)) return { icon: Link2, colorClass: "text-sky-500" };
@@ -1704,20 +1713,21 @@ function onKeydown(event: KeyboardEvent) {
           </button>
         </template>
         <span v-else class="w-3.5 h-3.5 shrink-0" />
-        <span class="relative flex shrink-0" :style="{ width: `${treeIconSize}px`, height: `${treeIconSize}px` }" :class="{ 'overflow-visible': node.valid === false || isDisabledTrigger }">
+        <span class="relative flex shrink-0" :style="{ width: `${treeIconSize}px`, height: `${treeIconSize}px` }" :class="{ 'overflow-visible': node.valid === false || disabledIndicator }">
           <ConnectionBadgeIcon v-if="node.type === 'connection' && connectionIconStyle === 'badge'" :connection="iconConnection" :connected="isConnectionConnected" />
           <ConnectionIcon v-else-if="node.type === 'connection'" :connection="iconConnection" class="h-3.5 w-3.5 shrink-0" :class="node.connectionId && !isConnectionConnected ? 'saturate-50 opacity-70' : ''" />
           <Loader2 v-else-if="node.type === 'load-more' && node.isLoading" class="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
           <component v-else :is="getIconInfo(node)?.icon || Database" class="size-full shrink-0" :class="databaseOpenVisual.iconClass" />
           <CircleX v-if="node.valid === false" data-invalid-object-indicator="true" class="pointer-events-none absolute -right-1 -bottom-1 h-2.5 w-2.5 rounded-full bg-background text-destructive stroke-[3]" aria-hidden="true" />
           <span
-            v-if="isDisabledTrigger"
-            data-disabled-trigger-indicator="true"
+            v-if="disabledIndicator"
+            :data-disabled-trigger-indicator="disabledIndicator === 'trigger' ? 'true' : undefined"
+            :data-disabled-login-indicator="disabledIndicator === 'sqlserver-login' ? 'true' : undefined"
             class="absolute -bottom-1 h-2.5 w-2.5 rounded-full bg-background text-muted-foreground"
             :class="node.valid === false ? '-left-1' : '-right-1'"
             role="img"
-            :aria-label="t('objects.disabled')"
-            :title="t('objects.disabled')"
+            :aria-label="t(disabledIndicator === 'trigger' ? 'objects.disabled' : 'sqlServerSecurity.disabled')"
+            :title="t(disabledIndicator === 'trigger' ? 'objects.disabled' : 'sqlServerSecurity.disabled')"
           >
             <Ban class="h-2.5 w-2.5 stroke-[3]" aria-hidden="true" />
           </span>
@@ -1761,6 +1771,8 @@ function onKeydown(event: KeyboardEvent) {
                   'tree-connection-label': node.type === 'connection' || node.type === 'connection-group',
                   'tree-object-label': node.type !== 'connection' && node.type !== 'connection-group',
                   'font-semibold': isLoginUserNode(),
+                  'tree-sqlserver-principal-label': node.type === 'sqlserver-login' || node.type === 'sqlserver-role',
+                  'text-muted-foreground': disabledIndicator === 'sqlserver-login',
                 },
               ]"
               >{{ visibleLabel(node) }}</span
@@ -1822,7 +1834,8 @@ function onKeydown(event: KeyboardEvent) {
                   node.type === 'group-types' ||
                   node.type === 'group-partitions' ||
                   node.type === 'type-attributes' ||
-                  node.type === 'type-methods') &&
+                  node.type === 'type-methods' ||
+                  sqlServerSecurityGroupKind(node.type)) &&
                 node.objectCount != null
               "
               class="text-muted-foreground text-[10px] shrink-0"
