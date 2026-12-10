@@ -122,6 +122,7 @@ profiles:
     icon: sqlserver
     port: 1433
     user: sa
+    urlParams: "Persist Security Info=True;Pooling=False;MultipleActiveResultSets=False;Connect Timeout=30;Encrypt=False;TrustServerCertificate=True;Packet Size=4096;Command Timeout=0"
     category: sql
   - id: oracle
     dbType: oracle

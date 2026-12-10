@@ -16,6 +16,12 @@ describe("generated connection profiles", () => {
     expect(CONNECTION_PROFILES.argo).toMatchObject({ type: "argo", urlParams: "auth=noSasl" });
   });
 
+  it("defaults SQL Server advanced parameters without affecting other profiles", () => {
+    expect(CONNECTION_PROFILES.sqlserver.urlParams).toBe("Persist Security Info=True;Pooling=False;MultipleActiveResultSets=False;Connect Timeout=30;Encrypt=False;TrustServerCertificate=True;Packet Size=4096;Command Timeout=0");
+    expect(CONNECTION_PROFILES.mysql.urlParams).toBe("");
+    expect(CONNECTION_PROFILES.postgres.urlParams).toBe("");
+  });
+
   it("keeps internal variants out of the main picker", () => {
     const optionIds = new Set(CONNECTION_PICKER_OPTIONS.map((option) => option.value));
     expect(optionIds.has("mongodb-legacy")).toBe(false);
