@@ -94,9 +94,10 @@ const changePassword = ref(!editing);
 const password = ref("");
 const passwordConfirmation = ref("");
 const oldPassword = ref("");
+const reenterOldPassword = ref(false);
 const canSendPassword = isTauriRuntime() || globalThis.isSecureContext === true;
 const passwordMatches = computed(() => password.value === passwordConfirmation.value);
-const passwordValid = computed(() => !loginMode || !changePassword.value || (canSendPassword && validSqlServerLoginPassword(password.value) && passwordMatches.value && (!oldPassword.value || validSqlServerLoginPassword(oldPassword.value))));
+const passwordValid = computed(() => !loginMode || !changePassword.value || (canSendPassword && validSqlServerLoginPassword(password.value) && passwordMatches.value && (oldPassword.value ? validSqlServerLoginPassword(oldPassword.value) : !reenterOldPassword.value)));
 const validName = computed(() => validSqlServerSecurityName(name.value) && (editing || (name.value.trimEnd().toLowerCase() !== "public" && !name.value.startsWith("##") && (!loginMode || !name.value.includes("\\")))));
 const databaseOptions = computed(() => [...new Set([database.value, ...(current.value?.defaultDatabase ? [current.value.defaultDatabase] : []), ...options.value.databases.filter((db) => !db.temp).map((db) => db.name)])].filter(Boolean));
 const languageOptions = computed(() => [...new Set([...(current.value?.defaultLanguage ? [current.value.defaultLanguage] : []), ...options.value.languages])]);
@@ -208,10 +209,11 @@ const title = computed(() => (review.value ? s("review") : editing ? s(loginMode
 const selectClass = "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50";
 const checkClass = "size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-ring";
 
-function clearPassword() {
+function clearPassword(requireCurrentPassword = false) {
   password.value = "";
   passwordConfirmation.value = "";
   oldPassword.value = "";
+  reenterOldPassword.value = requireCurrentPassword;
 }
 
 async function load() {
@@ -355,10 +357,11 @@ async function apply() {
       reviewText: decision.lines.join("\n"),
       execute: async () => {
         if (!writable.value) return undefined;
+        const usedOldPassword = decision.password && !!oldPassword.value;
         try {
           return await api.applySqlServerSecurity(source.connectionId, decision.request.kind === "saveLogin" && decision.password ? { ...decision.request, password: password.value, oldPassword: oldPassword.value || undefined } : decision.request);
         } finally {
-          clearPassword();
+          clearPassword(usedOldPassword);
         }
       },
     });
@@ -369,11 +372,15 @@ async function apply() {
       void store.refreshSqlServerSecurityPrincipals(source.connectionId, source.kind).catch(() => toast(s("refreshFailed")));
       return;
     }
+    review.value = undefined;
     if (result?.status === "serverError") error.value = result.code === 51026 ? s("unsupported") : s(result.code === 4611 ? "delegatedPermissions" : "serverError", { code: result.code });
     else if (result?.status === "encryptionRequired") error.value = s("databaseEncryptionRequired");
     else if (result?.status === "rejected") error.value = result.reason ?? s("rejected");
-    else markUnknownOutcome();
-    review.value = undefined;
+    else return markUnknownOutcome();
+    if (decision.password) {
+      tab.value = "general";
+      void nextTick(() => document.getElementById(`${uid}-password`)?.focus());
+    }
   } catch {
     markUnknownOutcome();
   } finally {
@@ -452,10 +459,11 @@ onMounted(load);
                       ><Input :id="`${uid}-confirm`" v-model="passwordConfirmation" type="password" maxlength="128" autocomplete="new-password" :disabled="!canSendPassword" :aria-invalid="!!passwordConfirmation && !passwordMatches" />
                     </div>
                     <div v-if="editing" class="grid gap-1.5">
-                      <Label :for="`${uid}-old-password`">{{ s("oldPassword") }}</Label
+                      <Label :for="`${uid}-old-password`">{{ s(reenterOldPassword ? "reenterOldPassword" : "oldPassword") }}</Label
                       ><Input
                         :id="`${uid}-old-password`"
                         v-model="oldPassword"
+                        :required="reenterOldPassword"
                         type="password"
                         maxlength="128"
                         autocomplete="current-password"

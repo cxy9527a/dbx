@@ -159,10 +159,10 @@ async fn apply_security_batch(
         .workload_session_pool_cleanup_guard(connection_id, database, &session_id)
         .await
         .ok_or("Could not reserve a dedicated SQL Server security session.")?;
-    let key = state
-        .get_or_create_sqlserver_security_pool(connection_id, &session_id)
-        .await
-        .map_err(|_| "Could not open a dedicated SQL Server security session in master.")?;
+    let key = match state.get_or_create_sqlserver_security_pool(connection_id, &session_id, sets_password).await {
+        Ok(key) => key,
+        Err(error) => return Ok(SqlServerSecurityOutcome::connection_failed(&error, sets_password)),
+    };
     let result = async {
         let client = match state.pool_handle(&key).await {
             Some(PoolKind::SqlServer(client)) => client,

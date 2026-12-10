@@ -136,6 +136,57 @@ it("reviews a new login and mapping without exposing the password, and refreshes
   expect(mocks.guard.mock.calls[0][0].scope).toBe("connection");
 });
 
+it("returns to the cleared password field after a TLS failure and keeps the selected roles for retry", async () => {
+  mocks.apply.mockResolvedValueOnce({ status: "encryptionRequired" });
+  await mount(source);
+  await edit("Login name", "fresh_login");
+  await edit("New password", fixturePassword);
+  await edit("Confirm password", fixturePassword);
+  await selectTab("Server Roles");
+  field("dbcreator").click();
+  await nextTick();
+  button("Review changes").click();
+  await nextTick();
+  button("Apply changes").click();
+  await vi.waitFor(() => expect(button("General").getAttribute("aria-selected")).toBe("true"));
+  await vi.waitFor(() => expect(document.activeElement).toBe(field("New password")));
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("sslrootcert");
+  expect(field("Login name").value).toBe("fresh_login");
+  expect(field("New password").value).toBe("");
+  expect(field("Confirm password").value).toBe("");
+  expect(button("Review changes").disabled).toBe(true);
+  expect(mocks.refresh).not.toHaveBeenCalled();
+  await edit("New password", fixturePassword);
+  await edit("Confirm password", fixturePassword);
+  button("Review changes").click();
+  await nextTick();
+  button("Apply changes").click();
+  await vi.waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(1));
+  expect(mocks.apply).toHaveBeenCalledTimes(2);
+  expect(mocks.apply).toHaveBeenLastCalledWith(source.connectionId, expect.objectContaining({ roles: [{ name: "dbcreator", add: true }] }));
+});
+
+it.each(["encryptionRequired", "rejected", "serverError"] as const)("requires the current password again after %s if it was included in the first attempt", async (status) => {
+  mocks.apply.mockResolvedValueOnce({ status, code: 18456 });
+  await mount({ ...source, principal: reportLogin });
+  field("Change password").click();
+  await nextTick();
+  await edit("New password", fixturePassword);
+  await edit("Confirm password", fixturePassword);
+  const currentPassword = fixturePassword.split("").reverse().join("");
+  await edit("Current password (optional)", currentPassword);
+  await selectTab("Server Roles");
+  button("Review changes").click();
+  await nextTick();
+  button("Apply changes").click();
+  await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
+  await edit("New password", fixturePassword);
+  await edit("Confirm password", fixturePassword);
+  expect(button("Review changes").disabled).toBe(true);
+  await edit("Re-enter current password", currentPassword);
+  expect(button("Review changes").disabled).toBe(false);
+});
+
 it("keeps non-SQL logins read-only", async () => {
   await mount({ ...source, principal: systemLogin });
   expect(field("Login name").readOnly).toBe(true);

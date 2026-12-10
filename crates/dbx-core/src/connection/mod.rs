@@ -2710,10 +2710,28 @@ impl AppState {
             return Ok(PoolKind::agent(client));
         }
 
+        self.connect_native_sqlserver_pool(
+            config,
+            host,
+            port,
+            db::sqlserver::SqlServerSession::Configured(config.init_script.as_deref()),
+            connect_timeout,
+        )
+        .await
+    }
+
+    async fn connect_native_sqlserver_pool(
+        &self,
+        config: &ConnectionConfig,
+        host: &str,
+        port: u16,
+        session: db::sqlserver::SqlServerSession<'_>,
+        connect_timeout: Duration,
+    ) -> Result<PoolKind, String> {
         let client = self
             .http_tunnels
             .with_connection_errors(host, port, |port| {
-                db::sqlserver::connect_with_port_explicit_and_init_script(
+                db::sqlserver::connect_for_session(
                     host,
                     port,
                     config.sqlserver_port_explicit() || config.has_effective_transport_layers(),
@@ -2721,7 +2739,7 @@ impl AppState {
                     &config.password,
                     config.database.as_deref(),
                     config.url_params.as_deref(),
-                    config.init_script.as_deref(),
+                    session,
                     connect_timeout,
                 )
             })
@@ -3466,7 +3484,7 @@ impl AppState {
             None,
             AgentSessionRole::Workload,
             Some(attempt),
-            false,
+            None,
         )
         .await
     }
@@ -3826,7 +3844,7 @@ impl AppState {
             client_session_id,
             session_role,
             connection_attempt,
-            false,
+            None,
         )
         .await
         .map(|receipt| receipt.pool_key)
@@ -3836,6 +3854,7 @@ impl AppState {
         &self,
         connection_id: &str,
         client_session_id: &str,
+        sets_password: bool,
     ) -> Result<String, String> {
         self.get_or_create_pool_for_session_inner_with_receipt(
             connection_id,
@@ -3844,7 +3863,11 @@ impl AppState {
             Some(client_session_id),
             AgentSessionRole::Workload,
             None,
-            true,
+            Some(if sets_password {
+                db::sqlserver::SqlServerSession::PasswordChange
+            } else {
+                db::sqlserver::SqlServerSession::Configured(None)
+            }),
         )
         .await
         .map(|receipt| receipt.pool_key)
@@ -3859,13 +3882,13 @@ impl AppState {
         client_session_id: Option<&str>,
         session_role: AgentSessionRole,
         connection_attempt: Option<u64>,
-        sqlserver_security_session: bool,
+        sqlserver_security_session: Option<db::sqlserver::SqlServerSession<'_>>,
     ) -> Result<ConnectionPoolReceipt, String> {
         let config = {
             let configs = self.configs.read().await;
             configs.get(connection_id).ok_or("Connection config not found")?.clone()
         };
-        if sqlserver_security_session
+        if sqlserver_security_session.is_some()
             && (config.read_only || config.db_type != DatabaseType::SqlServer || sqlserver_uses_legacy_driver(&config))
         {
             return Err("SQL Server security requires a writable native connection.".into());
@@ -4175,13 +4198,10 @@ impl AppState {
                 db::clickhouse_driver::test_connection(&client, connect_timeout).await?;
                 PoolKind::ClickHouse(client)
             }
-            DatabaseType::SqlServer if sqlserver_security_session => {
-                // An init script could commit before the security transaction starts.
-                let mut config = db_config.clone();
-                config.init_script = None;
-                self.connect_sqlserver_pool(&config, &host, port, connect_timeout).await?
-            }
-            DatabaseType::SqlServer => self.connect_sqlserver_pool(&db_config, &host, port, connect_timeout).await?,
+            DatabaseType::SqlServer => match sqlserver_security_session {
+                Some(session) => self.connect_native_sqlserver_pool(&db_config, &host, port, session, connect_timeout).await?,
+                None => self.connect_sqlserver_pool(&db_config, &host, port, connect_timeout).await?,
+            },
             DatabaseType::Elasticsearch => {
                 let mut client = db::elasticsearch_driver::EsClient::from_config(
                     &url,
@@ -13341,6 +13361,32 @@ sleep 30
         config.driver_profile = Some("sqlserver".to_owned());
         config.url_params = Some("sqlserverAuth=windows;sqlserverEncryption=disabled".to_owned());
         assert!(validate_connection_url_params(&config).unwrap_err().contains("native SQL Server driver"));
+    }
+
+    #[tokio::test]
+    async fn sqlserver_password_writes_verify_the_certificate_name_even_on_a_compatibility_connection() {
+        use crate::admin::sqlserver_security::{apply_sqlserver_security, SqlServerSecurityOutcome};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::test_storage::open(&dir.path().join("storage.db")).await.unwrap();
+        let state = AppState::new_with_plugin_dir(storage, dir.path().join("plugins"));
+        let mut config = mysql_config(Some("master"));
+        config.db_type = DatabaseType::SqlServer;
+        config.url_params = Some("Encrypt=False;TrustServerCertificate=True;hostNameInCertificate=invalid/name".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.port = listener.local_addr().unwrap().port();
+        config.connect_timeout_secs = 1;
+        state.configs.write().await.insert(config.id.clone(), config.clone());
+        let request = serde_json::from_value(json!({"kind":"saveLogin", "name":"fixture", "password":"x"})).unwrap();
+        let result = apply_sqlserver_security(&state, &config.id, request).await;
+        assert!(matches!(result, SqlServerSecurityOutcome::EncryptionRequired));
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+
+        drop(listener);
+        let request = serde_json::from_value(json!({"kind":"saveRole", "name":"fixture"})).unwrap();
+        let result = apply_sqlserver_security(&state, &config.id, request).await;
+        assert!(matches!(result, SqlServerSecurityOutcome::Rejected { .. }));
     }
 
     #[tokio::test]

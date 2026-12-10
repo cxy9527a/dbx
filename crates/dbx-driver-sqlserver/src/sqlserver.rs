@@ -491,10 +491,11 @@ async fn connect_with_port_explicit_raw(
     pass: &str,
     database: Option<&str>,
     url_params: Option<&str>,
+    session: SqlServerSession<'_>,
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
     let auth_mode = sqlserver_authentication_mode(url_params)?;
-    let tls_policy = sqlserver_tls_policy(auth_mode, url_params)?;
+    let tls_policy = session.tls_policy(auth_mode, url_params)?;
     let authentication = auth_mode.auth_method(user, pass)?;
     let host = sqlserver_host_with_url_instance(host, port, port_explicit, url_params)?;
     let host = host.as_ref();
@@ -552,12 +553,18 @@ pub async fn connect_with_port_explicit(
     url_params: Option<&str>,
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
-    let mut client =
-        connect_with_port_explicit_raw(host, port, port_explicit, user, pass, database, url_params, timeout).await?;
-    run_init_script(&mut client, SQLSERVER_SESSION_OPTIONS).await.map_err(|error| {
-        format!("Failed to apply the SQL Server session options required by catalog queries: {error}")
-    })?;
-    Ok(client)
+    connect_with_port_explicit_and_init_script(
+        host,
+        port,
+        port_explicit,
+        user,
+        pass,
+        database,
+        url_params,
+        None,
+        timeout,
+    )
+    .await
 }
 
 /// Connect and run the connection-level init script on the new session.
@@ -577,9 +584,59 @@ pub async fn connect_with_port_explicit_and_init_script(
     init_script: Option<&str>,
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
+    connect_for_session(
+        host,
+        port,
+        port_explicit,
+        user,
+        pass,
+        database,
+        url_params,
+        SqlServerSession::Configured(init_script),
+        timeout,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub enum SqlServerSession<'a> {
+    Configured(Option<&'a str>),
+    PasswordChange,
+}
+
+impl SqlServerSession<'_> {
+    fn tls_policy(
+        self,
+        auth_mode: SqlServerAuthenticationMode,
+        url_params: Option<&str>,
+    ) -> Result<SqlServerTlsPolicy, String> {
+        match self {
+            Self::Configured(_) => sqlserver_tls_policy(auth_mode, url_params),
+            Self::PasswordChange => {
+                parse_sqlserver_certificate_verification_options(url_params).map(SqlServerTlsPolicy::RequiredVerified)
+            }
+        }
+    }
+}
+
+pub async fn connect_for_session(
+    host: &str,
+    port: u16,
+    port_explicit: bool,
+    user: &str,
+    pass: &str,
+    database: Option<&str>,
+    url_params: Option<&str>,
+    session: SqlServerSession<'_>,
+    timeout: Duration,
+) -> Result<SqlServerClient, String> {
     let mut client =
-        connect_with_port_explicit(host, port, port_explicit, user, pass, database, url_params, timeout).await?;
-    if let Some(script) = init_script.map(str::trim).filter(|script| !script.is_empty()) {
+        connect_with_port_explicit_raw(host, port, port_explicit, user, pass, database, url_params, session, timeout)
+            .await?;
+    run_init_script(&mut client, SQLSERVER_SESSION_OPTIONS).await.map_err(|error| {
+        format!("Failed to apply the SQL Server session options required by catalog queries: {error}")
+    })?;
+    if let SqlServerSession::Configured(Some(script)) = session {
         run_init_script(&mut client, script).await?;
     }
     Ok(client)
@@ -817,8 +874,39 @@ fn is_sqlserver_tls_handshake_error(error: &str) -> bool {
     error.contains("tls") && (error.contains("handshake") || error.contains("eof") || error.contains("performing i/o"))
 }
 
-/// Server certificate verification requested with `trustServerCertificate=false`
-/// (or by default for Windows authentication).
+const NAMED_INSTANCE_CERT_HOST_ERROR: &str = "hostNameInCertificate cannot be used with a named instance resolved through SQL Server Browser; set the instance port explicitly";
+
+impl SqlServerSecurityOutcome {
+    pub fn connection_failed(error: &str, sets_password: bool) -> Self {
+        let lower = error.to_ascii_lowercase();
+        let reason = if error == NAMED_INSTANCE_CERT_HOST_ERROR {
+            NAMED_INSTANCE_CERT_HOST_ERROR.to_owned()
+        } else if let Some(code) = sqlserver_error_number(error) {
+            format!("SQL Server rejected the connection to master (error {code}).")
+        } else if lower.contains("timed out") {
+            "The SQL Server connection to master timed out.".into()
+        } else if sets_password
+            && !is_sqlserver_login_or_catalog_error(error)
+            && (is_sqlserver_tls_handshake_error(error)
+                || [
+                    "certificate",
+                    "sslrootcert",
+                    "error forming tls connection",
+                    "handshakefailure",
+                    "protocolversion",
+                ]
+                .iter()
+                .any(|marker| lower.contains(marker)))
+        {
+            return Self::EncryptionRequired;
+        } else {
+            "Could not open a dedicated SQL Server security session in master.".into()
+        };
+        Self::Rejected { reason }
+    }
+}
+
+/// Certificate chain and host name to verify for a required TLS connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SqlServerCertificateVerification {
     /// CA certificate (`.pem`, `.crt` or `.der`) from `sslrootcert`; system roots when absent.
@@ -948,9 +1036,7 @@ async fn try_connect(
                 // Routed connections are checked against the host the server redirected to.
                 if let Some(host_name) = verification.host_name.as_deref().filter(|_| redirects == 0) {
                     if uses_named_instance_resolution {
-                        return Err("hostNameInCertificate cannot be used with a named instance resolved through \
-                                    SQL Server Browser; set the instance port explicitly"
-                            .into());
+                        return Err(NAMED_INSTANCE_CERT_HOST_ERROR.into());
                     }
                     config.host(host_name);
                 }
@@ -5811,6 +5897,65 @@ mod tests {
     }
 
     #[test]
+    fn password_changes_require_verified_tls_with_the_saved_ca_and_host_name() {
+        use super::{
+            SqlServerAuthenticationMode as Auth, SqlServerCertificateVerification, SqlServerSession, SqlServerTlsPolicy,
+        };
+
+        let defaults = Some("Encrypt=False;TrustServerCertificate=True");
+        assert_eq!(
+            SqlServerSession::Configured(None).tls_policy(Auth::SqlServer, defaults),
+            Ok(SqlServerTlsPolicy::LegacyCompatible)
+        );
+        for params in [None, defaults] {
+            assert_eq!(
+                SqlServerSession::PasswordChange.tls_policy(Auth::SqlServer, params),
+                Ok(SqlServerTlsPolicy::RequiredVerified(SqlServerCertificateVerification {
+                    ca_file: None,
+                    host_name: None
+                }))
+            );
+        }
+        let params = Some(
+            r"Encrypt=True;TrustServerCertificate=True;sslrootcert={C:\certs\ca;1.pem};hostNameInCertificate=db.example.test",
+        );
+        for auth in [Auth::Windows, Auth::SqlServer] {
+            assert_eq!(
+                SqlServerSession::PasswordChange.tls_policy(auth, params),
+                Ok(SqlServerTlsPolicy::RequiredVerified(SqlServerCertificateVerification {
+                    ca_file: Some(r"C:\certs\ca;1.pem".into()),
+                    host_name: Some("db.example.test".into())
+                }))
+            );
+        }
+        assert!(SqlServerSession::PasswordChange
+            .tls_policy(Auth::SqlServer, Some("hostNameInCertificate=bad/host"))
+            .is_err());
+    }
+
+    #[test]
+    fn password_session_reports_certificate_errors_separately_from_login_and_network_failures() {
+        use super::SqlServerSecurityOutcome::{self, EncryptionRequired, Rejected};
+        for error in [
+            "I/O: invalid peer certificate: UnknownIssuer",
+            "Error forming TLS connection: invalid dns name",
+            "Could not read provided CA certificate!",
+        ] {
+            assert!(matches!(SqlServerSecurityOutcome::connection_failed(error, true), EncryptionRequired));
+        }
+        for (error, expected) in [
+            (super::NAMED_INSTANCE_CERT_HOST_ERROR, "instance port"),
+            ("Login failed for test (code: 18456, state: 1)", "18456"),
+            ("SQL Server handshake timed out (5s)", "timed out"),
+        ] {
+            assert!(
+                matches!(SqlServerSecurityOutcome::connection_failed(error, true), Rejected { reason } if reason.contains(expected))
+            );
+        }
+        assert!(matches!(SqlServerSecurityOutcome::connection_failed("certificate error", false), Rejected { .. }));
+    }
+
+    #[test]
     fn sqlserver_certificate_verification_rejects_contradictions() {
         use super::sqlserver_certificate_verification;
 
@@ -6286,6 +6431,43 @@ mod tests {
         hop2_task.await.unwrap();
 
         assert!(client.is_ok(), "client connection failed: {:?}", client.err());
+    }
+
+    #[tokio::test]
+    async fn password_change_rejects_a_server_without_tls_without_retrying() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_prelogin_response()).await.unwrap();
+            let next_packet = read_mock_tds_packet(&mut socket).await.unwrap();
+            assert_eq!(next_packet[0], 0x12, "expected TLS ClientHello inside a pre-login packet");
+            listener
+        });
+        let result = super::connect_for_session(
+            "127.0.0.1",
+            port,
+            true,
+            "",
+            "",
+            Some("master"),
+            Some("Encrypt=False;TrustServerCertificate=True"),
+            super::SqlServerSession::PasswordChange,
+            Duration::from_secs(3),
+        )
+        .await;
+        let error = result.err().expect("unverified password session must fail");
+        assert!(
+            matches!(
+                super::SqlServerSecurityOutcome::connection_failed(&error, true),
+                super::SqlServerSecurityOutcome::EncryptionRequired
+            ),
+            "{error}"
+        );
+        let listener = server.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
     }
 
     #[cfg(windows)]
