@@ -2213,6 +2213,7 @@ export type TreeNodeType =
   | "tablespace"
   | "datafile"
   | "doris-catalog"
+  | "sqlserver-server-objects"
   | "linked-server-root"
   | "linked-server"
   | "linked-server-catalog"
@@ -2222,6 +2223,9 @@ export type TreeNodeType =
   | "sqlserver-roles"
   | "sqlserver-login"
   | "sqlserver-role"
+  | "sqlserver-database-security"
+  | "sqlserver-database-users"
+  | "sqlserver-database-roles"
   | "schema"
   | "table"
   | "view"
@@ -2276,6 +2280,9 @@ export type TreeNodeType =
   | "dameng-users"
   | "dameng-roles"
   | "dameng-job-admin"
+  | "sqlserver-agent"
+  | "sqlserver-agent-jobs"
+  | "sqlserver-agent-activity"
   | "database-job-admin"
   | "saved-sql-root"
   | "saved-sql-folder"
@@ -2361,6 +2368,7 @@ export interface TreeNode {
   linkedServer?: string;
   linkedCatalog?: string;
   linkedSchema?: string;
+  linkedDirectoryStatus?: { kind: "empty" | "unsupported" } | { kind: "denied" | "unavailable"; reason: string };
   sqlServerPrincipal?: { id: number; disabled: boolean };
   mqTenant?: string;
   mqInitialTab?: "topics";
@@ -2597,6 +2605,7 @@ export interface TableStructureEditorDraft {
   constraints?: ConstraintInfo[];
   existingPrimaryKey?: NonNullable<import("@/lib/table/tableStructureEditorSql").BuildTableStructureChangeSqlOptions["primaryKeyChange"]>;
   oracleConstraintChange?: import("@/lib/table/tableStructureEditorSql").OracleConstraintChange;
+  sqlServerConstraintDraft?: import("@/lib/table/sqlServerConstraints").SqlServerConstraintDraft;
   oracleForeignKeyCreateRecovery?: {
     tableName: string;
     tableExists: boolean;
@@ -2674,7 +2683,7 @@ export interface QueryPageJumpProgress {
   targetPage: number;
 }
 
-export type TabOutputView = "result" | "graph" | "summary" | "explain" | "chart" | "messages" | "profile";
+export type TabOutputView = "result" | "text" | "graph" | "summary" | "explain" | "chart" | "messages" | "profile";
 
 export type RedisResultViewMode = "grid" | "console";
 
@@ -2683,6 +2692,7 @@ export type TabPageUiState = Record<string, unknown>;
 /** UI-only state that must survive an inactive tab's component being unmounted. */
 export interface TabUiState {
   activeOutputView?: TabOutputView;
+  sqlServerStatistics?: boolean;
   /** Redis query results default to grid; a per-tab override selects command-line output. */
   redisResultViewMode?: RedisResultViewMode;
   resultTransposeEnabled?: boolean;
@@ -2738,6 +2748,7 @@ export interface DatabaseSearchTabState {
 }
 
 export interface QueryTab {
+  sqlServerAgentView?: "jobs" | "activity";
   isDefaultQuery?: boolean;
   id: string;
   /** Stable creation time used when tabs are displayed in creation order. */
@@ -2937,6 +2948,7 @@ export interface QueryTab {
     | "database-jobs"
     | "processlist"
     | "sqlserver-trace"
+    | "sqlserver-agent"
     | "pl-debug"
     | "mysql-dashboard"
     | "postgres-dashboard"
@@ -3334,6 +3346,7 @@ export interface TransferTaskConfig {
   targetTableNameCase: TransferTableNameCase;
   targetColumnNameCase?: TransferColumnNameCase;
   quoteTargetColumnNames: boolean;
+  /** 0 selects a batch size automatically. */
   batchSize: number;
   /** Per-operation timeout for this task. Undefined inherits each connection; 0 disables the limit. */
   operationTimeoutSecs?: number;

@@ -848,6 +848,9 @@ async fn execute_sql_file_content_inner(
 ) -> Result<(), String> {
     let import_target = sql_file_import_target(state, &request.connection_id, &request.database).await;
     validate_table_restore_target(request, import_target.as_ref(), 1)?;
+    if import_target.as_ref().is_some_and(|target| target.db_type == DatabaseType::SqlServer) {
+        crate::sql::validate_sqlserver_go_counts(file_content)?;
+    }
     let mut statements = split_sql_file_import_statements_with_control(
         file_content,
         import_target.as_ref().map(|target| target.db_type),

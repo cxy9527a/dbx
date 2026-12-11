@@ -12,6 +12,7 @@ import type { ConnectionConfig, DatabaseType, SidebarLayout } from "@/types/data
 import type { ConnectionListSortMode } from "@/lib/sidebar/connectionListSort";
 import type { SqlServerMaintenanceSource } from "@/lib/database/sqlServerMaintenanceSql";
 import type { SqlServerSecuritySource } from "@/lib/database/sqlServerSecurity";
+import type { SqlServerLinkedServerSource } from "@/lib/sqlserver/sqlServerLinkedServer";
 
 const showTransferDialog = ref(false);
 const transferTaskId = ref<string | null>(null);
@@ -38,6 +39,7 @@ const oracleDatapumpPrefillDatabase = ref("");
 const oracleDatapumpMode = ref<"export" | "import">("export");
 const sqlServerMaintenance = ref<SqlServerMaintenanceSource | null>(null);
 const sqlServerSecurity = ref<SqlServerSecuritySource | null>(null);
+const sqlServerLinkedServer = ref<SqlServerLinkedServerSource | null>(null);
 const showTableDataGenerateDialog = ref(false);
 const tableDataGenerateSessionId = ref<string | null>(null);
 const showFieldLineageDialog = ref(false);
@@ -391,6 +393,14 @@ export function useDialogSources() {
         connectionStore.sqlServerSecuritySource = null;
       },
     );
+    watch(
+      () => connectionStore.sqlServerLinkedServerSource,
+      (source) => {
+        if (!source) return;
+        sqlServerLinkedServer.value ??= source;
+        connectionStore.sqlServerLinkedServerSource = null;
+      },
+    );
 
     watch(
       () => connectionStore.oracleDatapumpSource,
@@ -708,6 +718,7 @@ export function useDialogSources() {
     damengDumpMode,
     sqlServerMaintenance,
     sqlServerSecurity,
+    sqlServerLinkedServer,
     showTableDataGenerateDialog,
     tableDataGenerateSessionId,
     showFieldLineageDialog,

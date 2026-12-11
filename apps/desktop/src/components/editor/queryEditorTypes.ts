@@ -45,6 +45,7 @@ export interface QueryEditorProps {
   autoFocus?: boolean;
   forceWordWrap?: boolean;
   hideExecutionControls?: boolean;
+  previewSqlcmd?: (tabId: string, script: string) => void;
   enableExplainShortcut?: boolean;
   canExplain?: boolean;
   isExecuting?: boolean;

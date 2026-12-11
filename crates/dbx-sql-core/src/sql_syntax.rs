@@ -2,12 +2,15 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 
 use crate::models::connection::DatabaseType;
 use crate::sql::statement_ranges_for_database;
-use crate::sql_analysis::{analyze_sql_references, normalize_dialect, SqlReferenceAnalysis, SqlTextSpan};
+use crate::sql_analysis::{
+    analyze_sql_references, analyze_sqlserver_editor_batch, normalize_dialect, SqlReferenceAnalysis, SqlTextSpan,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,7 +63,11 @@ pub fn analyze_sql_syntax(sql: &str, dialect: Option<&str>) -> Vec<SqlSyntaxDiag
 }
 
 fn analyze_statement(sql: &str, dialect: &str) -> SqlEditorAnalysis {
-    let analysis = analyze_sql_references(sql, Some(dialect));
+    let analysis = if dialect == "sqlserver" {
+        analyze_sqlserver_editor_batch(sql)
+    } else {
+        analyze_sql_references(sql, Some(dialect))
+    };
     let diagnostic = missing_expression_diagnostic(sql, dialect)
         .or_else(|| analysis.as_ref().err().map(|error| diagnostic_for_error(sql, dialect, error)));
     match analysis {
@@ -82,17 +89,30 @@ fn missing_expression_diagnostic(sql: &str, dialect: &str) -> Option<SqlSyntaxDi
         tokens.into_iter().filter(|token| !matches!(token.token, Token::Whitespace(_) | Token::EOF)).collect();
     for index in 1..tokens.len() {
         let token = &tokens[index];
-        let text = token_text(sql, token.span);
-        if !text.eq_ignore_ascii_case("AND") && !text.eq_ignore_ascii_case("OR") {
+        if !matches!(&token.token, Token::Word(word) if matches!(word.keyword, Keyword::AND | Keyword::OR)) {
             continue;
         }
-        let previous = token_text(sql, tokens[index - 1].span);
         if !matches!(
-            previous,
-            "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "||" | "|" | "+" | "-" | "*" | "/" | "%" | "," | "("
+            tokens[index - 1].token,
+            Token::Eq
+                | Token::Lt
+                | Token::Gt
+                | Token::LtEq
+                | Token::GtEq
+                | Token::Neq
+                | Token::StringConcat
+                | Token::Pipe
+                | Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::Mod
+                | Token::Comma
+                | Token::LParen
         ) {
             continue;
         }
+        let text = token_text(sql, token.span);
         return Some(SqlSyntaxDiagnostic {
             message: format!("Expected: an expression, found: {text}"),
             severity: "error".to_string(),
@@ -109,6 +129,7 @@ fn database_type_for_dialect(dialect: &str) -> DatabaseType {
         "postgres" => DatabaseType::Postgres,
         "mysql" => DatabaseType::Mysql,
         "sqlite" => DatabaseType::Sqlite,
+        "sqlserver" => DatabaseType::SqlServer,
         _ => DatabaseType::Sqlite,
     }
 }
@@ -116,19 +137,18 @@ fn database_type_for_dialect(dialect: &str) -> DatabaseType {
 fn diagnostic_for_error(sql: &str, dialect: &str, error: &str) -> SqlSyntaxDiagnostic {
     let message = error.strip_prefix("sql parser error: ").unwrap_or(error).to_string();
     let location = parser_location(&message).unwrap_or_else(|| end_location(sql));
-    let span = token_span_for_location(sql, dialect, location).unwrap_or(SqlTextSpan {
-        start_line: location.line as usize,
-        start_column: location.column as usize,
-        end_line: location.line as usize,
-        end_column: location.column as usize,
+    let dialect = dialect_for_id(dialect);
+    let tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize_with_location().ok();
+    let token = tokens.as_deref().and_then(|tokens| {
+        tokens.iter().find(|token| !matches!(token.token, Token::Whitespace(_)) && location < token.span.end)
     });
-    SqlSyntaxDiagnostic {
-        message,
-        severity: "error".to_string(),
-        span,
-        expected: Vec::new(),
-        found: token_text_for_location(sql, dialect, location),
-    }
+    let span = token.map_or_else(|| location.span_to(location), |token| token.span);
+    let found = match token {
+        Some(token) => Some(token_text(sql, token.span).to_string()),
+        None if tokens.is_some() && location == end_location(sql) => Some("EOF".to_string()),
+        None => None,
+    };
+    SqlSyntaxDiagnostic { message, severity: "error".to_string(), span: span.into(), expected: Vec::new(), found }
 }
 
 /// sqlparser 0.62 exposes parser locations only through its Display text. Keep this
@@ -165,43 +185,9 @@ fn dialect_for_id(dialect: &str) -> Box<dyn Dialect> {
         "postgres" => Box::new(PostgreSqlDialect {}),
         "mysql" => Box::new(MySqlDialect {}),
         "sqlite" => Box::new(SQLiteDialect {}),
+        "sqlserver" => Box::new(MsSqlDialect {}),
         _ => Box::new(GenericDialect {}),
     }
-}
-
-fn token_span_for_location(sql: &str, dialect: &str, location: Location) -> Option<SqlTextSpan> {
-    let dialect = dialect_for_id(dialect);
-    let tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize_with_location().ok()?;
-    let token = token_at_location(&tokens, location)?;
-    Some(SqlTextSpan::from(token.span))
-}
-
-fn token_text_for_location(sql: &str, dialect: &str, location: Location) -> Option<String> {
-    let dialect = dialect_for_id(dialect);
-    let tokens = Tokenizer::new(dialect.as_ref(), sql).tokenize_with_location().ok()?;
-    let token = token_at_location(&tokens, location)?;
-    if matches!(token.token, Token::EOF) {
-        return Some("EOF".to_string());
-    }
-
-    Some(token_text(sql, token.span).to_string())
-}
-
-fn token_at_location(tokens: &[TokenWithSpan], location: Location) -> Option<&TokenWithSpan> {
-    let mut fallback = None;
-    for token in tokens {
-        if matches!(token.token, Token::Whitespace(_)) {
-            continue;
-        }
-        fallback = Some(token);
-        if location < token.span.start {
-            return Some(token);
-        }
-        if location >= token.span.start && location < token.span.end {
-            return Some(token);
-        }
-    }
-    fallback
 }
 
 fn token_text(sql: &str, span: Span) -> &str {
@@ -276,6 +262,46 @@ mod tests {
             assert!(diagnostic.expected.iter().any(|value| value.contains("expression")), "{dialect}: {diagnostic:?}");
             assert_eq!(diagnostic.found.as_deref(), Some("AND"), "{dialect}: {diagnostic:?}");
             assert_eq!(diagnostic.span.start_column, 43, "{dialect}: {diagnostic:?}");
+        }
+    }
+
+    #[test]
+    fn sqlserver_editor_parses_tsql_batches_with_bracketed_identifiers() {
+        let sql = "DECLARE @n INT = 2\r\nSELECT TOP (@n) [x = AND y], [a]]b] FROM #items";
+        let result = analyze_sql_editor(sql, Some("sqlserver"));
+        assert!(result.references.is_some() && result.syntax.is_empty(), "{result:?}");
+    }
+
+    #[test]
+    fn sqlserver_editor_positions_use_mssql_tokens_and_unicode_scalar_columns() {
+        let sql = "-- first line\r\nSELECT N'😀' FROM [x = AND y] WHERE v = AND v > 1";
+        let result = analyze_sql_editor(sql, Some("sqlserver"));
+        let error = &result.syntax[0];
+        assert_eq!(error.found.as_deref(), Some("AND"));
+        assert_eq!(error.span.start_line, 2);
+        assert_eq!(
+            error.span.start_column,
+            sql.lines().nth(1).unwrap().split("AND v").next().unwrap().chars().count() + 1
+        );
+    }
+
+    #[test]
+    fn sqlserver_editor_locates_eof_after_crlf_and_non_bmp_text() {
+        let sql = "-- first line\r\nSELECT N'😀' +";
+        let result = analyze_sql_editor(sql, Some("sqlserver"));
+        let diagnostic = &result.syntax[0];
+        assert_eq!(diagnostic.span.start_line, 2);
+        assert_eq!(diagnostic.span.start_column, "SELECT N'😀' +".chars().count() + 1);
+        assert_eq!(diagnostic.found.as_deref(), Some("EOF"));
+    }
+
+    #[test]
+    fn sqlserver_editor_does_not_certify_skipped_hints_or_unsupported_statements() {
+        let hint = "SELECT name FROM sys.objects OPTION (MAXDOP nonsense);";
+        assert!(analyze_sql_references(hint, Some("sqlserver")).is_ok());
+        for sql in [hint, "DBCC CHECKDB", "SELECT * FROM dbo.users WHERE id = )"] {
+            let result = analyze_sql_editor(sql, Some("sqlserver"));
+            assert!(result.parser_error.is_some() && !result.syntax.is_empty(), "{sql}: {result:?}");
         }
     }
 

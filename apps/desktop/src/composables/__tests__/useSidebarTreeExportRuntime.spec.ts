@@ -6,6 +6,7 @@ const toastMock = vi.hoisted(() => vi.fn());
 const copyToClipboardMock = vi.hoisted(() => vi.fn());
 const addExportTaskMock = vi.hoisted(() => vi.fn());
 const updateTableExportTaskMock = vi.hoisted(() => vi.fn());
+const nativeRuntime = vi.hoisted(() => ({ enabled: false, savePath: vi.fn(), write: vi.fn() }));
 const apiMock = vi.hoisted(() => ({
   buildTableSelectSql: vi.fn(async () => 'SELECT * FROM "main"."users" LIMIT 10000'),
   closeClientConnectionSession: vi.fn(),
@@ -16,12 +17,13 @@ const apiMock = vi.hoisted(() => ({
   exportQueryResultXlsx: vi.fn(),
   getColumns: vi.fn(),
   getTableDdl: vi.fn(),
+  getObjectSource: vi.fn(),
   startTableExport: vi.fn(),
   exportMongodbQuery: vi.fn(),
 }));
 
 vi.mock("@/lib/backend/api", () => apiMock);
-vi.mock("@/lib/common/clipboard", () => ({ copyToClipboard: copyToClipboardMock }));
+vi.mock("@/lib/common/clipboard", () => ({ copyToClipboard: copyToClipboardMock, copyVerbatimToClipboard: copyToClipboardMock }));
 vi.mock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
 vi.mock("@/composables/useToast", () => ({ useToast: () => ({ toast: toastMock }) }));
 vi.mock("@/composables/useExportTracker", () => ({ useExportTracker: () => ({ addTask: addExportTaskMock, updateTableExportTask: updateTableExportTaskMock }) }));
@@ -74,7 +76,7 @@ function exportSettings() {
   };
 }
 
-function structureRuntimeFixture(databaseType: "mysql" | "oracle" | "oceanbase-oracle" = "mysql") {
+function structureRuntimeFixture(databaseType: "mysql" | "oracle" | "oceanbase-oracle" | "sqlserver" = "mysql") {
   const scope = effectScope();
   const firstNode = { id: "first-table", type: "table", label: "A", connectionId: "conn-1", database: "db", schema: "app" } as TreeNode;
   const secondNode = { ...firstNode, id: "second-table", label: "B" } as TreeNode;
@@ -316,6 +318,68 @@ describe("useSidebarTreeExportRuntime", () => {
       expect(isLoadingStructurePreview.value).toBe(false);
     } finally {
       scope.stop();
+    }
+  });
+
+  it("uses ordinary DDL export for a single SQL Server table", async () => {
+    const { scope, runtime } = structureRuntimeFixture("sqlserver");
+    apiMock.getTableDdl.mockResolvedValue("CREATE TABLE [app].[A] ([id] int)");
+    try {
+      await runtime.exportStructure();
+      expect(structurePreviewSql.value).toContain("CREATE TABLE [app].[A]");
+      expect(structurePreviewError.value).toBe("");
+      expect(apiMock.executeQuery).not.toHaveBeenCalled();
+    } finally {
+      scope.stop();
+    }
+  });
+
+  it("invalidates pending SQL Server catalog reads and clears an older script on a failed reload", async () => {
+    const { scope, runtime, activeNode, secondNode, connectionStore } = structureRuntimeFixture("sqlserver");
+    secondNode.type = "procedure";
+    secondNode.objectName = "stored.B";
+    const catalog = (columns: string, rows: unknown[][]) => ({ columns: columns.split(" "), rows });
+    const metadata = (name: string, kind: string, bytes: number | null) =>
+      catalog("db owner name kind visible column_count source_bytes ansi_nulls quoted_identifier parent_schema parent_name disabled fk_count missing_definition", [["db", "app", name, kind, 1, 1, bytes, true, true, null, null, null, 0, 0]]);
+    const edges = "direction object_schema object_name object_class caller_dependent object_database object_server";
+    const source = "ALTER PROC [stored.B] AS SELECT * FROM app.A; -- last line";
+    apiMock.getObjectSource.mockResolvedValue({ name: "stored.B", schema: "app", object_type: "PROCEDURE", source });
+    apiMock.getTableDdl.mockResolvedValue("CREATE TABLE [app].[A] ([id] int)");
+    const paused = deferred<ReturnType<typeof catalog>>();
+    apiMock.executeQuery.mockReturnValueOnce(paused.promise).mockImplementation(async (_connection, _db, sql: string) => {
+      if (sql.includes("AS column_count")) return sql.includes("[stored.B]") ? metadata("stored.B", "P", source.length * 2) : metadata("A", "U", null);
+      if (sql.includes("AS fk_name")) return catalog("fk_name ref_schema ref_table ordinal col ref_col on_delete on_update replication untrusted disabled", []);
+      return catalog(edges, sql.includes("[stored.B]") ? [["DEPENDS_ON", "app", "A", "OBJECT_OR_COLUMN", false, null, null]] : []);
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    connectionStore.selectedTreeNodeIds = [activeNode.value.id, secondNode.id];
+    try {
+      const stale = runtime.exportStructure();
+      await vi.waitFor(() => expect(apiMock.executeQuery).toHaveBeenCalledOnce());
+      connectionStore.treeNodes.reverse();
+      connectionStore.selectedTreeNodeIds = [secondNode.id, activeNode.value.id];
+      activeNode.value = secondNode;
+      await runtime.exportStructure();
+      const script = structurePreviewSql.value;
+      expect(script).toContain("CREATE TABLE [app].[A]");
+      expect(script).toContain("\nGO\nCREATE PROCEDURE [app].[stored.B] AS SELECT * FROM app.A; -- last line\nGO\n");
+      expect(script.indexOf("CREATE TABLE")).toBeLessThan(script.indexOf("CREATE PROCEDURE"));
+      paused.resolve(metadata("A", "U", null));
+      await stale;
+      expect(structurePreviewSql.value).toBe(script);
+      expect(apiMock.getTableDdl).toHaveBeenCalledOnce();
+      await runtime.copyStructurePreview();
+      expect(copyToClipboardMock).toHaveBeenLastCalledWith(script);
+      apiMock.executeQuery.mockResolvedValueOnce({ ...metadata("stored.B", "P", source.length * 2), truncated: true });
+      await runtime.exportStructure();
+      expect(structurePreviewError.value).toMatch(/incomplete/i);
+      expect(structurePreviewSql.value).toBe("");
+      await runtime.copyStructurePreview();
+      expect(copyToClipboardMock).toHaveBeenCalledOnce();
+    } finally {
+      scope.stop();
+      log.mockRestore();
+      apiMock.executeQuery.mockReset();
     }
   });
 

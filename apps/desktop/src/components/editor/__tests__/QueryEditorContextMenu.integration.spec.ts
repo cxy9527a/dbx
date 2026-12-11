@@ -25,6 +25,7 @@ function mountMenu(layout: "full" | "grouped" = "full") {
     executeScriptFromContextPosition: vi.fn(),
     executeInNewResultTabFromContextMenu: vi.fn(),
     explainFromContextMenu: vi.fn(),
+    parseOnlyFromContextMenu: vi.fn(),
     requestPreviewChanges: vi.fn(),
     exportQueryFromContextMenu: vi.fn(),
     toggleCommentFromContextMenu: vi.fn(),
@@ -367,6 +368,27 @@ describe("QueryEditor extracted context menu", () => {
     });
     button("settings.shortcutRedo").click();
     expect(actions.redoFromContextMenu).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["full", "grouped"] as const)("offers SQL Server Parse independently of execution in the %s menu", async (layout) => {
+    const { state, actions, open } = mountMenu(layout);
+    const showActions = async () => {
+      await open();
+      if (layout === "grouped") {
+        button("common.more").click();
+        await nextTick();
+      }
+    };
+    await showActions();
+    expect(document.body.textContent).not.toContain("editor.contextMenu.parseOnly");
+    Object.assign(state, { databaseType: "sqlserver", canParseOnly: true, hideExecutionControls: true, readOnly: true });
+    await showActions();
+    expect(button("editor.contextMenu.parseOnly").disabled).toBe(true);
+    state.hasContent = true;
+    await showActions();
+    button("editor.contextMenu.parseOnly").click();
+    expect(actions.parseOnlyFromContextMenu).toHaveBeenCalledExactlyOnceWith();
+    expect(actions.executeFromContextMenu).not.toHaveBeenCalled();
   });
 
   it("enables explain plan only when executable SQL exists and explain is permitted", async () => {

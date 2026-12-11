@@ -33,7 +33,7 @@ import { ensureReadOnlyWriteAccess } from "@/lib/database/readOnlyWriteAccess";
 import { mysqlDataCharsetEnabled } from "@/lib/connection/mysqlDataCharset";
 import { useProductionSafetyStore } from "@/stores/productionSafetyStore";
 import type { SqlExecutionDangerRequest } from "@/stores/sqlExecutionDangerStore";
-import type { ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
+import type { ConnectionConfig, DatabaseType, QueryResult, QueryTab, TabOutputView } from "@/types/database";
 import type { MultiDbExecutionTarget, MultiDbResultRunExecution, MultiDbTargetExecutionResult, MultiDbManualTransaction } from "@/types/sqlExecution";
 import { codeMirrorSqlDialectForConnection, effectiveDatabaseTypeForConnection, kingbaseSqlDatabaseType } from "@/lib/database/jdbcDialect";
 import { oracleTriggerReadOptions } from "@/lib/database/oracleTriggerIdentity";
@@ -202,7 +202,7 @@ export function useSqlExecution(deps: {
   activeConnection: ComputedRef<ConnectionConfig | undefined>;
   executableSql: ComputedRef<string>;
   resolveExecutableSql?: (snapshot?: SqlExecutionSnapshot, tab?: QueryTab) => Promise<string>;
-  activeOutputView: Ref<"result" | "graph" | "summary" | "explain" | "chart" | "messages" | "profile">;
+  activeOutputView: Ref<TabOutputView>;
   blockDangerousRedisCommands?: Ref<boolean>;
   onMissingConnection?: (tabId?: string) => void;
   onMissingDatabase?: (tabId?: string) => void;

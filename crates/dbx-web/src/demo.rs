@@ -62,6 +62,8 @@ const BLOCKED_EXACT: &[&str] = &[
     // 插件数据访问授权写入（插件读取已存连接数据的许可）
     "plugin/data/grant",
     "query/sqlserver-security",
+    "query/sqlserver-agent/apply",
+    "query/sqlserver-linked-server/apply",
 ];
 
 /// 非 GET 请求整族拦截的前缀：插件/JDBC/驱动安装与运行时控制、云同步外发通道。
@@ -208,6 +210,8 @@ mod tests {
             (Method::POST, "tunnel-profiles/save"),
             (Method::POST, "app-settings/config/decrypt"),
             (Method::POST, "query/sqlserver-security"),
+            (Method::POST, "query/sqlserver-agent/apply"),
+            (Method::POST, "query/sqlserver-linked-server/apply"),
             (Method::GET, "ssh/config-hosts"),
             (Method::POST, "plugins/install"),
             (Method::POST, "plugins/marketplace/install"),

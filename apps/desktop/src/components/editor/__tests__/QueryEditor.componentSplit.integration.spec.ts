@@ -16,8 +16,11 @@ import { useConnectionStore } from "@/stores/connectionStore";
 import { createTableReferenceDropEvent, createTableReferenceHoverEvent, setActiveTableReferencePayload, type QueryEditorTableReferencePayload } from "@/lib/editor/queryEditorTableDrop";
 import type { QueryEditorProps } from "../queryEditorTypes";
 import { focusedQueryEditorView, queryEditorInsertContext } from "@/lib/editor/focusedQueryEditorView";
+import * as api from "@/lib/backend/api";
+import { useToast } from "@/composables/useToast";
 
-vi.mock("@/lib/common/clipboard", () => ({
+vi.mock("@/lib/common/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/common/clipboard")>()),
   copyToClipboard: vi.fn().mockResolvedValue(undefined),
   readTextFromClipboard: vi.fn().mockResolvedValue("alice\nbob"),
 }));
@@ -118,6 +121,67 @@ function clickFoldMarker(view: EditorView, marker: HTMLElement, position: number
     hitTest.mockRestore();
   }
 }
+
+describe("QueryEditor explicit SQL Server Parse", () => {
+  async function clickParse(host: HTMLElement, view: EditorView) {
+    vi.spyOn(view, "posAtCoords").mockReturnValue(null);
+    host.querySelector("[data-query-editor-root]")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await nextTick();
+    const action = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")).find((entry) => entry.textContent?.includes("editor.contextMenu.parseOnly"));
+    expect(action?.disabled).toBe(false);
+    action!.click();
+  }
+
+  it("analyzes secondary ranges, maps a Unicode diagnostic, and preserves selection until Locate", async () => {
+    const analyzed = vi.spyOn(api, "analyzeSqlEditor").mockResolvedValue({ parserError: "Unexpected ) at Line: 2, Column: 4", syntax: [] });
+    const { host, view, settingsStore, onExecute, onExecuteInNewResultTab } = await mountEditor({ modelValue: "SELECT 1\r\nskip me\r\nabc \u{1f600}, )", databaseType: "sqlserver", dialect: "sqlserver" });
+    settingsStore.editorSettings.sidebarMenuLayout = "full";
+    settingsStore.editorSettings.sqlSemanticDiagnosticsEnabled = false;
+    const doc = view.state.doc;
+    const selection = EditorSelection.create([EditorSelection.range(0, 8), EditorSelection.cursor(10), EditorSelection.range(doc.length, doc.line(3).from + 4)], 1);
+    view.dispatch({ selection });
+    await clickParse(host, view);
+    const { message, action } = useToast();
+    await vi.waitFor(() => expect(message.value).toBe("editor.parseUnverifiedAt"));
+    expect(analyzed).toHaveBeenCalledExactlyOnceWith("SELECT 1\n\u{1f600}, )", "sqlserver");
+    expect(view.state.selection.eq(selection)).toBe(true);
+    expect(action.value).toBeDefined();
+    action.value!.onClick();
+    expect(view.state.selection.main.head).toBe(doc.length - 1);
+    expect(onExecute).not.toHaveBeenCalled();
+    expect(onExecuteInNewResultTab).not.toHaveBeenCalled();
+  });
+
+  it.each(["edit", "switch back", "close"])("drops a late parser reply after %s", async (change) => {
+    let finish!: () => void;
+    const analyzed = vi.spyOn(api, "analyzeSqlEditor").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ parserError: "late", syntax: [] });
+        }),
+    );
+    const { host, view, props, settingsStore, unmount, onExecute } = await mountEditor({ modelValue: "SELECT 1\nGO\nSELECT 2", databaseType: "sqlserver", dialect: "sqlserver" });
+    settingsStore.editorSettings.sidebarMenuLayout = "full";
+    settingsStore.editorSettings.sqlSemanticDiagnosticsEnabled = false;
+    useToast().dismissToast();
+    await clickParse(host, view);
+    expect(analyzed).toHaveBeenCalledExactlyOnceWith("SELECT 1\n", "sqlserver");
+    if (change === "close") unmount();
+    if (change === "edit") view.dispatch({ changes: { from: 0, insert: " " } });
+    if (change === "switch back") {
+      const original = props.tabId;
+      props.tabId = "split-b";
+      await nextTick();
+      props.tabId = original;
+      await nextTick();
+    }
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(analyzed).toHaveBeenCalledOnce();
+    expect(useToast().visible.value).toBe(false);
+    expect(onExecute).not.toHaveBeenCalled();
+  });
+});
 
 describe("QueryEditor component split integration", () => {
   it.each(["mysql", "sqlserver"] as const)("folds the outer SQL statement from a shared ending line in %s", async (databaseType) => {

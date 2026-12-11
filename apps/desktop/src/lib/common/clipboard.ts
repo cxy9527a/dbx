@@ -261,8 +261,11 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 export async function copyToClipboard(text: string, env: ClipboardEnvironment = globalThis as unknown as ClipboardEnvironment): Promise<void> {
-  text = clipboardLineEndings(text);
+  return copyVerbatimToClipboard(clipboardLineEndings(text), env);
+}
 
+/** Use for scripts whose quoted identifiers and string literals can contain line breaks. */
+export async function copyVerbatimToClipboard(text: string, env: ClipboardEnvironment = globalThis as unknown as ClipboardEnvironment): Promise<void> {
   if (isTauriRuntime(env as unknown as Record<string, unknown>)) {
     try {
       const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");

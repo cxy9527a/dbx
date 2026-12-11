@@ -13,6 +13,10 @@ const TABLE_VIEW_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW"];
 const TABLE_VIEW_MV_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "MATERIALIZED_VIEW"];
 
 const ROUTINE_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "PROCEDURE", "FUNCTION"];
+export function isSqlServerCatalogObject(dbType: DatabaseType | undefined, kind: string): boolean {
+  return dbType === "sqlserver" && (kind === "SYNONYM" || kind === "SEQUENCE" || kind === "TYPE");
+}
+
 const MYSQL_OBJECTS: SidebarObjectKind[] = ["TABLE", "VIEW", "PROCEDURE", "FUNCTION", "TRIGGER", "EVENT"];
 
 // PostgreSQL-family databases with a verified pg_type listing path. TYPE only
@@ -94,9 +98,6 @@ const DATABASE_TYPE_OBJECTS = new Map<DatabaseType, SidebarObjectKind[]>([
   ["xugu", XUGU_OBJECTS],
   ["firebird", FIREBIRD_OBJECTS],
   ["mysql", MYSQL_OBJECTS],
-  // Explicit entry so schema-diff routine gating can opt in without relying on the
-  // unknown-type ROUTINE_OBJECTS fallback. Keep the same object set the fallback
-  // already used (no TRIGGER/SEQUENCE expansion in this change).
   ["sqlserver", ROUTINE_OBJECTS],
   // table and view
   ["sqlite", TABLE_VIEW_OBJECTS],
@@ -161,8 +162,8 @@ function isSourceReadableObjectKind(kind: SidebarObjectKind, dbType?: DatabaseTy
   return true;
 }
 
-export function databaseObjectCapabilities(dbType?: DatabaseType, compatibilityMode?: string): DatabaseObjectCapabilities {
-  const sidebarObjects = sidebarObjectKindsForDatabase(dbType, compatibilityMode);
+export function databaseObjectCapabilities(dbType?: DatabaseType, compatibilityMode?: string, productVersion?: string): DatabaseObjectCapabilities {
+  const sidebarObjects = sidebarObjectKindsForDatabase(dbType, compatibilityMode, productVersion);
   return {
     sidebarObjects,
     sourceReadable: sidebarObjects.filter((kind) => isSourceReadableObjectKind(kind, dbType)),
@@ -225,8 +226,13 @@ export function schemaDiffRoutineObjectTypesIntersection(sourceDbType?: Database
   return [];
 }
 
-export function sidebarObjectKindsForDatabase(dbType?: DatabaseType, compatibilityMode?: string): SidebarObjectKind[] {
+export function sidebarObjectKindsForDatabase(dbType?: DatabaseType, compatibilityMode?: string, productVersion?: string): SidebarObjectKind[] {
   if (!dbType) return [...TABLE_VIEW_OBJECTS];
+  if (dbType === "sqlserver") {
+    const major = Number(/^\s*(\d+)\./.exec(productVersion ?? "")?.[1]);
+    if (major >= 11) return [...ROUTINE_OBJECTS, "SYNONYM", "SEQUENCE", "TYPE"];
+    if (major >= 9) return [...ROUTINE_OBJECTS, "SYNONYM", "TYPE"];
+  }
   const mode = compatibilityMode?.trim().toUpperCase();
   const inOracleMode = mode === "A";
   if (dbType === "opengauss" && inOracleMode) return [...OPENGAUSS_A_OBJECTS];
@@ -248,7 +254,7 @@ export function sidebarObjectKindsForDatabase(dbType?: DatabaseType, compatibili
  * before dispatching getObjectSource.
  */
 export function supportsTypeObjectSource(dbType?: DatabaseType): boolean {
-  return dbType === "oracle" || dbType === "oceanbase-oracle" || dbType === "dameng" || dbType === "xugu";
+  return dbType === "oracle" || dbType === "oceanbase-oracle" || dbType === "dameng" || dbType === "xugu" || dbType === "sqlserver";
 }
 
 export function supportsOracleFamilyTypeManagement(dbType?: DatabaseType): boolean {

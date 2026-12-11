@@ -4,6 +4,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::connection::AppState;
 use dbx_core::admin::sqlserver_security::{self, SqlServerSecurityOutcome, SqlServerSecurityRequest};
+use dbx_core::admin::{sqlserver_agent, sqlserver_linked};
 use dbx_core::backend_error::BackendError;
 use dbx_core::db;
 use dbx_core::models::connection::DatabaseType;
@@ -88,6 +89,85 @@ pub async fn apply_sqlserver_security(
         Ok(request) => sqlserver_security::apply_sqlserver_security(&state, &connection_id, request).await,
         Err(_) => SqlServerSecurityOutcome::Rejected { reason: "Invalid SQL Server security request.".into() },
     })
+}
+
+#[tauri::command]
+pub async fn get_sqlserver_agent_overview(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+) -> Result<sqlserver_agent::SqlServerAgentOverview, String> {
+    Ok(sqlserver_agent::sqlserver_agent_overview(&state, &connection_id).await)
+}
+
+#[tauri::command]
+pub async fn get_sqlserver_agent_catalog(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    kind: sqlserver_agent::catalog::Catalog,
+) -> Result<sqlserver_agent::catalog::CatalogResult, String> {
+    Ok(sqlserver_agent::catalog::read(&state, &connection_id, kind).await)
+}
+
+#[tauri::command]
+pub async fn get_sqlserver_agent_job(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    job_id: String,
+) -> Result<sqlserver_agent::SqlServerAgentJobDetail, String> {
+    Ok(sqlserver_agent::sqlserver_agent_job_detail(&state, &connection_id, &job_id).await)
+}
+
+#[tauri::command]
+pub async fn get_sqlserver_linked_server_details(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    server: String,
+) -> Result<sqlserver_linked::SqlServerLinkedServerDetails, String> {
+    Ok(sqlserver_linked::sqlserver_linked_server_details(&state, &connection_id, &server).await)
+}
+
+#[tauri::command]
+pub async fn test_sqlserver_linked_server(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    server: String,
+) -> Result<sqlserver_linked::SqlServerLinkedServerTest, String> {
+    Ok(sqlserver_linked::sqlserver_linked_server_test(&state, &connection_id, &server).await)
+}
+
+#[tauri::command]
+pub async fn apply_sqlserver_agent(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    request: serde_json::Value,
+) -> Result<sqlserver_agent::SqlServerAgentOutcome, String> {
+    match serde_json::from_value::<sqlserver_agent::SqlServerAgentRequest>(request) {
+        Ok(request) => Ok(sqlserver_agent::apply_sqlserver_agent(&state, &connection_id, request).await),
+        Err(_) => {
+            Ok(sqlserver_agent::SqlServerAgentOutcome::Rejected { reason: "Invalid SQL Server Agent request.".into() })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn apply_sqlserver_linked_server(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    request: serde_json::Value,
+) -> Result<sqlserver_linked::SqlServerLinkedServerOutcome, String> {
+    match serde_json::from_value::<sqlserver_linked::SqlServerLinkedServerRequest>(request) {
+        Ok(request) => Ok(sqlserver_linked::apply_sqlserver_linked_server(&state, &connection_id, request).await),
+        Err(_) => Ok(sqlserver_linked::SqlServerLinkedServerOutcome::Rejected {
+            reason: "Invalid linked server request.".into(),
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn preview_sqlserver_linked_server_script(request: serde_json::Value) -> Result<String, String> {
+    let request = serde_json::from_value::<sqlserver_linked::SqlServerLinkedServerRequest>(request)
+        .map_err(|_| "Invalid linked server request.".to_string())?;
+    sqlserver_linked::sqlserver_linked_server_script(&request)
 }
 
 #[tauri::command]
@@ -768,6 +848,7 @@ pub async fn execute_in_manual_transaction(
     bound_statements: Option<Vec<db::BlobBoundStatement>>,
     defer_lobs: Option<bool>,
     report_compilation_errors: Option<bool>,
+    sql_server_statistics: Option<bool>,
 ) -> Result<Vec<dbx_core::query::ExecuteMultiResult>, ManualTransactionCommandError> {
     let messages = query_messages_callback(&app, &state, execution_id.as_deref());
     dbx_core::query::query_messages::with_query_messages(
@@ -779,6 +860,7 @@ pub async fn execute_in_manual_transaction(
             &database,
             schema.as_deref(),
             dbx_core::query::ManualTransactionExecutionOptions {
+                sql_server_statistics: sql_server_statistics.unwrap_or(false),
                 defer_lobs: defer_lobs.unwrap_or(false),
                 bound_statements,
                 max_rows,

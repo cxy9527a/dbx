@@ -59,6 +59,7 @@ const queryStore = {
   updateSql: vi.fn(),
   setTableMeta: vi.fn(),
   openNacosAdmin: vi.fn(),
+  openSqlServerAgent: vi.fn(),
   openDamengJobAdmin: vi.fn(),
   openDatabaseJobAdmin: vi.fn(),
   openObjectBrowser: vi.fn(() => "object-browser-tab"),
@@ -141,6 +142,22 @@ afterEach(() => {
 });
 
 describe("SidebarTreeRuntimeHost expansion", () => {
+  it.each(["single", "double"] as const)("opens the Agent view using %s activation", async (activation) => {
+    settingsStore.editorSettings.sidebarActivation = activation;
+    connectionStore.getConfig.mockReturnValue({ db_type: "sqlserver", name: "Fixture" });
+    const host = ref<InstanceType<typeof SidebarTreeRuntimeHost> | null>(null);
+    const node: TreeNode = { id: "instance:activity", connectionId: "instance", type: "sqlserver-agent-activity", label: "tree.sqlServerAgentActivity" };
+    const app = createApp(defineComponent({ setup: () => () => h(SidebarTreeRuntimeHost, { ref: host, node, depth: 2 }) }));
+    mountedApps.push(app);
+    app.use(i18n).mount(document.createElement("div"));
+    host.value!.handleRowClick(node, 1);
+    await nextTick();
+    expect(queryStore.openSqlServerAgent).toHaveBeenCalledTimes(activation === "single" ? 1 : 0);
+    host.value!.handleRowClick(node, 2);
+    host.value!.handleRowDoubleClick(node, new MouseEvent("dblclick"));
+    await vi.waitFor(() => expect(queryStore.openSqlServerAgent).toHaveBeenCalledExactlyOnceWith("instance", "activity"));
+  });
+
   it.each(["dameng-job-admin", "database-job-admin"] as const)("opens %s through the direct-navigation production path", async (type) => {
     const node: TreeNode = { id: `c:${type}`, label: "Jobs", type, connectionId: "c", database: "" };
     const host = ref<InstanceType<typeof SidebarTreeRuntimeHost> | null>(null);

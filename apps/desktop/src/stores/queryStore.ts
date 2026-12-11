@@ -130,6 +130,7 @@ import {
   metadataSchemaForConnection,
   sqlServerQualifiesSqlWithTabSchema,
 } from "@/lib/database/jdbcDialect";
+import { supportsSqlServerStatistics } from "@/lib/connection/sqlServerLegacyCompatibility";
 import { frontendDeadlineForConnection, frontendQueryTimeoutDelayMs, queryTimeoutSecsForConnection } from "@/lib/sql/queryTimeout";
 import { queryResultNameFromPreamble, queryResultSourceLabel, queryResultSourceNameParts } from "@/lib/sql/queryResultSource";
 import { sqlServerCountUsesLocalTempTable } from "@/lib/query/queryResultCountSession";
@@ -4505,6 +4506,31 @@ export const useQueryStore = defineStore("query", () => {
     return registerOpenTab(tab);
   }
 
+  function openSqlServerAgent(connectionId: string, view: NonNullable<QueryTab["sqlServerAgentView"]> = "jobs") {
+    const existing = tabs.value.find((tab) => tab.mode === "sqlserver-agent" && tab.connectionId === connectionId && (tab.sqlServerAgentView ?? "jobs") === view);
+    if (existing) {
+      switchTab(existing.id);
+      return existing.id;
+    }
+
+    const conn = useConnectionStore().getConfig(connectionId);
+    const title = t(view === "jobs" ? "tree.sqlServerAgentJobs" : "tree.sqlServerAgentActivity");
+    const id = uuid();
+    const tab: QueryTab = {
+      id,
+      title: conn?.name ? `${conn.name} - ${title}` : title,
+      connectionId,
+      database: conn?.database || "",
+      sql: "",
+      isExecuting: false,
+      isCancelling: false,
+      isExplaining: false,
+      mode: "sqlserver-agent",
+      sqlServerAgentView: view,
+    };
+    return registerOpenTab(tab);
+  }
+
   function openSqlServerActivityTrace(connectionId: string) {
     const existing = tabs.value.find((tab) => tab.mode === "sqlserver-trace" && tab.connectionId === connectionId);
     if (existing) {
@@ -7689,7 +7715,8 @@ export const useQueryStore = defineStore("query", () => {
       tab.resultSortMode = undefined;
       tab.resultSortedSql = undefined;
     }
-    const producedResult = await executeTabSql(executionTabId, sql, { resultBaseSql: sql, resultSortedSql: undefined, ...options });
+    const sqlServerStatistics = tab?.mode === "query" && tab.uiState?.sqlServerStatistics === true && supportsSqlServerStatistics(useConnectionStore().getConfig(tab.connectionId));
+    const producedResult = await executeTabSql(executionTabId, sql, { resultBaseSql: sql, resultSortedSql: undefined, ...options, sqlServerStatistics });
     if (producedResult !== false) {
       const current = tabs.value.find((item) => item.id === executionTabId);
       if (current?.result) {
@@ -8984,6 +9011,7 @@ export const useQueryStore = defineStore("query", () => {
       sourceOffset?: number;
       syntaxDialect?: SqlParameterOptions["syntaxDialect"];
       sourceTraceId?: string;
+      sqlServerStatistics?: boolean;
       skipEnsureConnected?: boolean;
       tablePreviewMetadata?: Pick<NonNullable<QueryTab["tableMeta"]>, "columns" | "primaryKeys">;
       openInNewResultTab?: boolean;
@@ -9949,7 +9977,10 @@ export const useQueryStore = defineStore("query", () => {
 
       const queryResultMaxRows = tab.mode === "query" ? (options?.appendResult ? options.appendResult.maxRows : effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows)) : undefined;
 
-      if (tab.mode === "query") {
+      // Statistics must measure the submitted batches, including their full result streams.
+      const sqlServerStatistics = options?.sqlServerStatistics === true && tab.mode === "query";
+      if (sqlServerStatistics && !supportsSqlServerStatistics(conn)) throw new Error(t("toolbar.sqlServerStatisticsUnavailable"));
+      if (tab.mode === "query" && !sqlServerStatistics) {
         const prepared = await prepareEditableQueryExecution(tab, sqlToExecute, conn, effectiveDbType, executionDatabase, traceId, elapsed);
         sqlToExecute = prepared.sql;
         // Database sorting executes a generated wrapper around the user's query.
@@ -10196,6 +10227,7 @@ export const useQueryStore = defineStore("query", () => {
         // connection-local state and avoid MySQL pool resets on every refresh.
         const useJdbcDriverRowOffset = tab.mode === "data" && jdbcConnectionUsesDriverRowOffset(conn, effectiveDbType);
         const executionOptions = {
+          ...(sqlServerStatistics ? { executionMode: "sql_server_statistics" as const } : {}),
           ...(deferLobs ? { deferLobs: true } : {}),
           ...(typeof pageLimit === "number"
             ? useAgentResultSession
@@ -10259,7 +10291,7 @@ export const useQueryStore = defineStore("query", () => {
                 sqlToExecute,
                 (progress) => {
                   const current = findExecutionTab(id);
-                  if (current?.executionId === executionId) {
+                  if (current?.executionId === executionId && (!sqlServerStatistics || !isReplayCancelled())) {
                     applyBatchSqlProgress(current, progress, continueOnBatchError, batchResume?.startStatementIndex ?? 0);
                   }
                 },
@@ -10291,6 +10323,7 @@ export const useQueryStore = defineStore("query", () => {
             });
           }
         }
+        if (sqlServerStatistics && isReplayCancelled()) return false;
         if (useLegacyReadFallback) {
           executionPromise = executeWithoutManualTransaction();
         } else {
@@ -10320,13 +10353,15 @@ export const useQueryStore = defineStore("query", () => {
                   resultSessionId ? undefined : classificationSql,
                 ] as const;
                 const reportCompilationErrors = tab.mode === "query" && shouldReportOracleCompilationErrors(effectiveDbType, sqlToExecute);
-                const results = await (effectiveDbType === "sqlserver"
-                  ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs)
-                  : deferLobs
-                    ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs, undefined, true, ...(reportCompilationErrors ? [true] : []))
-                    : reportCompilationErrors
-                      ? api.executeInManualTransaction(...args, undefined, undefined, undefined, undefined, true)
-                      : api.executeInManualTransaction(...args));
+                const results = await (sqlServerStatistics
+                  ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs, undefined, undefined, undefined, true)
+                  : effectiveDbType === "sqlserver"
+                    ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs)
+                    : deferLobs
+                      ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs, undefined, true, ...(reportCompilationErrors ? [true] : []))
+                      : reportCompilationErrors
+                        ? api.executeInManualTransaction(...args, undefined, undefined, undefined, undefined, true)
+                        : api.executeInManualTransaction(...args));
                 bindLargeValueContext(results, sessionId);
                 for (const result of results) {
                   if (result.session_id) result.manual_transaction_session_id = sessionId;
@@ -10434,7 +10469,7 @@ export const useQueryStore = defineStore("query", () => {
           ];
         }
       }
-      if (findExecutionTab(id) !== tab || tab.executionId !== executionId || manualTransactionTargetEpoch(tab) !== executionTargetEpoch) {
+      if (findExecutionTab(id) !== tab || tab.executionId !== executionId || manualTransactionTargetEpoch(tab) !== executionTargetEpoch || (sqlServerStatistics && isReplayCancelled())) {
         void releaseResultLargeValues(...responseResults);
         return false;
       }
@@ -11653,7 +11688,9 @@ export const useQueryStore = defineStore("query", () => {
     return buildQueryMetadataPatch(context, result.sourceStatement, location.database, undefined, undefined, [], connection);
   }
 
-  function setActiveResultIndex(id: string, index: number) {
+  const deferredGridMetadata = new WeakSet<QueryResult>();
+
+  function setActiveResultIndex(id: string, index: number, { analyzeEditability = true } = {}) {
     const tab = findExecutionTab(id);
     if (!tab?.results || index < 0 || index >= tab.results.length) return;
     const previousPage = tab.result?.sqlPage;
@@ -11693,7 +11730,14 @@ export const useQueryStore = defineStore("query", () => {
     tab.queryEditabilityReason = undefined;
     tab.mongoEditTarget = undefined;
     syncActiveResultRunFromDisplayed(tab);
-    const sourceStatement = tab.result?.sourceStatement;
+    if (tab.result) deferredGridMetadata.add(tab.result);
+    if (analyzeEditability) loadDeferredGridMetadata(id);
+  }
+
+  function loadDeferredGridMetadata(id: string) {
+    const tab = findExecutionTab(id);
+    if (!tab?.result || !deferredGridMetadata.delete(tab.result)) return;
+    const sourceStatement = tab.result.sourceStatement;
     if (tab.mode === "query" && sourceStatement && splitMongoCommandRanges(sourceStatement).length === 0) {
       const metadataStartedAt = performance.now();
       const connection = useConnectionStore().getConfig(tab.connectionId);
@@ -12835,6 +12879,7 @@ export const useQueryStore = defineStore("query", () => {
     openXuguUserAdmin,
     openProcessList,
     openSqlServerActivityTrace,
+    openSqlServerAgent,
     openPlDebugTab,
     openMysqlDashboard,
     openPostgresDashboard,
@@ -12900,6 +12945,7 @@ export const useQueryStore = defineStore("query", () => {
     closeQueryResult,
     clearQueryResults,
     setActiveResultIndex,
+    loadDeferredGridMetadata,
     resolveResultMetadataForBatch,
     captureResultLegacyValuesForExport,
     executeCurrentTab,

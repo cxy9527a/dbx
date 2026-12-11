@@ -10,6 +10,13 @@ use tokio::sync::oneshot;
 
 use crate::error::AppError;
 use crate::state::WebState;
+use dbx_core::admin::sqlserver_agent::{
+    self, SqlServerAgentJobDetail, SqlServerAgentOutcome, SqlServerAgentOverview, SqlServerAgentRequest,
+};
+use dbx_core::admin::sqlserver_linked::{
+    self, SqlServerLinkedServerDetails, SqlServerLinkedServerOutcome, SqlServerLinkedServerRequest,
+    SqlServerLinkedServerTest,
+};
 use dbx_core::admin::sqlserver_security::{self, SqlServerSecurityOutcome, SqlServerSecurityRequest};
 use dbx_core::query_cancel::RunningTaskMetadata;
 
@@ -30,6 +37,124 @@ pub async fn apply_sqlserver_security(
     }
     let Json(body) = body.map_err(|_| AppError::bad_request("Invalid SQL Server security request."))?;
     Ok(Json(sqlserver_security::apply_sqlserver_security(&state.app, &body.connection_id, body.request).await))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SqlServerConnectionQuery {
+    #[serde(alias = "connection_id")]
+    connection_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SqlServerAgentJobQuery {
+    #[serde(alias = "connection_id")]
+    connection_id: String,
+    #[serde(alias = "job_id")]
+    job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SqlServerLinkedServerQuery {
+    #[serde(alias = "connection_id")]
+    connection_id: String,
+    server: String,
+}
+
+pub async fn get_sqlserver_agent_overview(
+    State(state): State<Arc<WebState>>,
+    axum::extract::Query(query): axum::extract::Query<SqlServerConnectionQuery>,
+) -> Result<Json<SqlServerAgentOverview>, AppError> {
+    Ok(Json(sqlserver_agent::sqlserver_agent_overview(&state.app, &query.connection_id).await))
+}
+
+#[derive(Deserialize)]
+pub struct AgentCatalogQuery {
+    connection_id: String,
+    kind: sqlserver_agent::catalog::Catalog,
+}
+
+pub async fn get_sqlserver_agent_catalog(
+    State(state): State<Arc<WebState>>,
+    axum::extract::Query(query): axum::extract::Query<AgentCatalogQuery>,
+) -> Result<Json<sqlserver_agent::catalog::CatalogResult>, AppError> {
+    Ok(Json(sqlserver_agent::catalog::read(&state.app, &query.connection_id, query.kind).await))
+}
+
+pub async fn get_sqlserver_agent_job(
+    State(state): State<Arc<WebState>>,
+    axum::extract::Query(query): axum::extract::Query<SqlServerAgentJobQuery>,
+) -> Result<Json<SqlServerAgentJobDetail>, AppError> {
+    Ok(Json(sqlserver_agent::sqlserver_agent_job_detail(&state.app, &query.connection_id, &query.job_id).await))
+}
+
+pub async fn get_sqlserver_linked_server_details(
+    State(state): State<Arc<WebState>>,
+    axum::extract::Query(query): axum::extract::Query<SqlServerLinkedServerQuery>,
+) -> Result<Json<SqlServerLinkedServerDetails>, AppError> {
+    Ok(Json(sqlserver_linked::sqlserver_linked_server_details(&state.app, &query.connection_id, &query.server).await))
+}
+
+pub async fn test_sqlserver_linked_server(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<SqlServerLinkedServerQuery>,
+) -> Result<Json<SqlServerLinkedServerTest>, AppError> {
+    Ok(Json(sqlserver_linked::sqlserver_linked_server_test(&state.app, &body.connection_id, &body.server).await))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplySqlServerAgentRequest {
+    connection_id: String,
+    request: SqlServerAgentRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplySqlServerLinkedServerRequest {
+    connection_id: String,
+    request: SqlServerLinkedServerRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewSqlServerLinkedServerScriptRequest {
+    request: SqlServerLinkedServerRequest,
+}
+
+pub async fn apply_sqlserver_agent(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    body: Result<Json<ApplySqlServerAgentRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<SqlServerAgentOutcome>, AppError> {
+    if super::mcp_policy::is_mcp_request(&headers) {
+        return Err(AppError::forbidden("SQL Server Agent changes are unavailable to MCP."));
+    }
+    let Json(body) = body.map_err(|_| AppError::bad_request("Invalid SQL Server Agent request."))?;
+    Ok(Json(sqlserver_agent::apply_sqlserver_agent(&state.app, &body.connection_id, body.request).await))
+}
+
+pub async fn apply_sqlserver_linked_server(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    body: Result<Json<ApplySqlServerLinkedServerRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<SqlServerLinkedServerOutcome>, AppError> {
+    if super::mcp_policy::is_mcp_request(&headers) {
+        return Err(AppError::forbidden("Linked server changes are unavailable to MCP."));
+    }
+    let Json(body) = body.map_err(|_| AppError::bad_request("Invalid linked server request."))?;
+    Ok(Json(sqlserver_linked::apply_sqlserver_linked_server(&state.app, &body.connection_id, body.request).await))
+}
+
+pub async fn preview_sqlserver_linked_server_script(
+    body: Result<Json<PreviewSqlServerLinkedServerScriptRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<String>, AppError> {
+    let Json(body) = body.map_err(|_| AppError::bad_request("Invalid linked server request."))?;
+    sqlserver_linked::sqlserver_linked_server_script(&body.request)
+        .map(Json)
+        .map_err(|reason| AppError::bad_request(reason.as_str()))
 }
 
 #[derive(Deserialize)]
@@ -1243,14 +1368,30 @@ pub async fn get_plugin_plan_capabilities(
     Ok(Json(capabilities))
 }
 
-/// Plugin Host API: read-only estimated plan acquisition. The request carries
-/// the original SQL only; the host generates and owns the EXPLAIN.
+/// Plugin Host & MCP API: read-only estimated plan acquisition. The request
+/// carries the original SQL only; the host generates and owns the EXPLAIN.
 pub async fn get_plugin_estimated_plan(
     State(state): State<Arc<WebState>>,
-    Json(request): Json<dbx_core::query::plugin_plan::PluginPlanRequest>,
+    headers: HeaderMap,
+    Json(mut request): Json<dbx_core::query::plugin_plan::PluginPlanRequest>,
 ) -> Result<Json<dbx_core::query::plugin_plan::PluginPlanResult>, AppError> {
-    let result =
-        dbx_core::query::plugin_plan::explain_estimated_plan(&state.app, request).await.map_err(AppError::from)?;
+    let result = if super::mcp_policy::is_mcp_request(&headers) {
+        let database = super::mcp_policy::ensure_sql(
+            &state,
+            &headers,
+            &request.connection_id,
+            request.database.as_deref().unwrap_or_default(),
+            &request.sql,
+            false,
+        )
+        .await?;
+        request.database = (!database.is_empty()).then_some(database);
+        dbx_core::query::plugin_plan::explain_estimated_plan_for_mcp(&state.app, request)
+            .await
+            .map_err(AppError::from)?
+    } else {
+        dbx_core::query::plugin_plan::explain_estimated_plan(&state.app, request).await.map_err(AppError::from)?
+    };
     Ok(Json(result))
 }
 
@@ -1789,6 +1930,79 @@ mod tests {
     use axum::extract::State as AxumState;
     use dbx_core::connection::AppState;
 
+    fn parse_strict_query<T: serde::de::DeserializeOwned>(uri: &str) -> T {
+        use axum::extract::Query;
+
+        let query = Query::<T>::try_from_uri(&uri.parse().unwrap()).unwrap();
+        let with_unknown = format!("{uri}&unexpected=1").parse().unwrap();
+        assert!(Query::<T>::try_from_uri(&with_unknown).is_err(), "{with_unknown}");
+        query.0
+    }
+
+    #[test]
+    fn sqlserver_web_agent_overview_query() {
+        for uri in [
+            "/api/query/sqlserver-agent/overview?connection_id=Lab+%2B+West",
+            "/api/query/sqlserver-agent/overview?connectionId=Lab+%2B+West",
+        ] {
+            let query = parse_strict_query::<SqlServerConnectionQuery>(uri);
+            assert_eq!(query.connection_id, "Lab + West");
+        }
+    }
+
+    #[test]
+    fn sqlserver_web_agent_job_query() {
+        for uri in [
+            "/api/query/sqlserver-agent/job?connection_id=lab&job_id=Night+%26+Day%2F2",
+            "/api/query/sqlserver-agent/job?connectionId=lab&jobId=Night+%26+Day%2F2",
+        ] {
+            let query = parse_strict_query::<SqlServerAgentJobQuery>(uri);
+            assert_eq!(query.connection_id, "lab");
+            assert_eq!(query.job_id, "Night & Day/2");
+        }
+    }
+
+    #[test]
+    fn sqlserver_web_linked_server_details_query() {
+        for uri in [
+            "/api/query/sqlserver-linked-server/details?connection_id=lab&server=QA+%2B+%E6%B5%8B%23A",
+            "/api/query/sqlserver-linked-server/details?connectionId=lab&server=QA+%2B+%E6%B5%8B%23A",
+        ] {
+            let query = parse_strict_query::<SqlServerLinkedServerQuery>(uri);
+            assert_eq!(query.connection_id, "lab");
+            assert_eq!(query.server, "QA + 测#A");
+        }
+    }
+
+    #[test]
+    fn sqlserver_web_linked_server_test_json() {
+        let body = br#"{"connectionId":"lab","server":"QA & Ops"}"#;
+        let query = Json::<SqlServerLinkedServerQuery>::from_bytes(body).unwrap();
+        assert_eq!(query.connection_id, "lab");
+        assert_eq!(query.server, "QA & Ops");
+
+        let extra = br#"{"connectionId":"lab","server":"QA & Ops","unexpected":1}"#;
+        assert!(Json::<SqlServerLinkedServerQuery>::from_bytes(extra).is_err());
+    }
+
+    #[tokio::test]
+    async fn sqlserver_web_linked_server_preview_invalid_json() {
+        use axum::handler::Handler;
+
+        for input in [r#"{"request":{"kind":"unknown-preview-kind"}}"#, r#"{"request":"#] {
+            let request = axum::http::Request::post("/api/query/sqlserver-linked-server/script")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(input))
+                .unwrap();
+            let response = preview_sqlserver_linked_server_script.call(request, ()).await;
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["detail"], "Invalid linked server request.");
+            assert!(!payload.to_string().contains("unknown-preview-kind"));
+        }
+    }
+
     async fn test_web_state() -> (Arc<WebState>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("dbx-web-query-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1861,6 +2075,26 @@ mod tests {
         assert_eq!(envelope["code"], "DBX-LEGACY-0001");
         assert_eq!(state.app.storage.type_execution_terminal(&binding).await.unwrap(), Some(false));
         assert!(state.app.running_queries.diagnostics().active_execution_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlserver_web_agent_and_linked_writes_refuse_mcp_before_connection_lookup() {
+        let (state, dir) = test_web_state().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-dbx-mcp-request", HeaderValue::from_static("1"));
+        let agent = serde_json::from_value(serde_json::json!({
+            "connectionId":"fixture-missing", "request":{"kind":"setEnabled","jobId":"01234567-89ab-4cde-8123-456789abcdef","enabled":false}
+        })).unwrap();
+        let linked = serde_json::from_value(serde_json::json!({
+            "connectionId":"fixture-missing", "request":{"kind":"saveOptions","name":"Fixture","options":[]}
+        }))
+        .unwrap();
+        let a = apply_sqlserver_agent(AxumState(state.clone()), headers.clone(), Ok(Json(agent))).await.unwrap_err();
+        let b = apply_sqlserver_linked_server(AxumState(state.clone()), headers, Ok(Json(linked))).await.unwrap_err();
+        assert_eq!(a.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(b.status, axum::http::StatusCode::FORBIDDEN);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

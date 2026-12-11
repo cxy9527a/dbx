@@ -95,6 +95,10 @@ export function sqlServerUsesLegacyCompatibility(config: Pick<ConnectionConfig, 
   return config.db_type === "sqlserver" && config.driver_profile === SQLSERVER_LEGACY_COMPATIBILITY_DRIVER_KEY;
 }
 
+export function supportsSqlServerStatistics(config?: Pick<ConnectionConfig, "db_type" | "driver_profile">): boolean {
+  return config?.db_type === "sqlserver" && config.driver_profile?.toLowerCase() !== SQLSERVER_LEGACY_COMPATIBILITY_DRIVER_KEY;
+}
+
 export function setSqlServerLegacyCompatibilityConfig(config: Pick<ConnectionConfig, "driver_label" | "driver_profile">, enabled: boolean): void {
   config.driver_profile = enabled ? SQLSERVER_LEGACY_COMPATIBILITY_DRIVER_KEY : SQLSERVER_NATIVE_DRIVER_PROFILE;
   config.driver_label = enabled ? SQLSERVER_LEGACY_COMPATIBILITY_DRIVER_LABEL : SQLSERVER_NATIVE_DRIVER_LABEL;

@@ -1,7 +1,10 @@
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionConfig } from "@/types/database";
-import { activeTabSidebarTarget } from "@/lib/sidebar/sidebarActiveTabTarget";
+import { activeTabSidebarTarget, expandSidebarLocatePath, findNodePathForTarget } from "@/lib/sidebar/sidebarActiveTabTarget";
+import { serializeOpenTabs, restoreOpenTabsPayload } from "@/lib/app/openTabsPersistence";
+import { filterSidebarTree } from "@/lib/sidebar/sidebarSearchTree";
+import { sidebarTreeDisplayLabel } from "@/lib/sidebar/sidebarTreeLabel";
 import { treeNodeRowAction } from "@/lib/sidebar/treeNodeClick";
 import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
 
@@ -36,6 +39,53 @@ describe("native Job navigation through the real stores", () => {
     connections.treeNodes = [{ id: "c", label: "Test", type: "connection", connectionId: "c", children: [] }];
     return { connections, queries: useQueryStore() };
   }
+  it.each(["sqlserver", "sqlserver-legacy", "mysql"] as const)(
+    "normalizes cached and refreshed %s instance navigation",
+    async (profile) => {
+      const { connections } = await stores(profile === "mysql" ? "mysql" : "sqlserver", { driver_profile: profile });
+      mocks.loadSchemaCache.mockResolvedValueOnce({ version: 3, cachedAt: new Date().toISOString(), children: [{ id: "c:cached", type: "database", label: "cached", database: "cached", connectionId: "c" }] });
+      await connections.loadDatabases("c");
+      const root = connections.treeNodes[0]!;
+      expect(root.children?.some((child) => child.label === "cached")).toBe(true);
+      expect(root.children?.filter((node) => node.type === "sqlserver-agent")).toHaveLength(profile === "mysql" ? 0 : 1);
+      for (const refresh of [false, true, false]) {
+        await connections.loadDatabases("c", { force: refresh });
+        const folders = root.children!.filter((node) => node.type === "sqlserver-agent");
+        expect(folders).toHaveLength(profile === "mysql" ? 0 : 1);
+        if (profile === "mysql") continue;
+        expect(folders[0]!.children?.map((child) => child.id)).toEqual(["c:__sqlserver_agent:jobs", "c:__sqlserver_agent:activity"]);
+        const target = { type: "management", connectionId: "c", nodeType: "sqlserver-agent-activity" } as const;
+        const path = findNodePathForTarget(target, [root])!;
+        folders[0]!.isExpanded = false;
+        expandSidebarLocatePath(path, (node) => node.type === "connection");
+        expect(folders[0]!.isExpanded).toBe(true);
+        const hits = filterSidebarTree([root], "Job Activity Monitor", new Set(), undefined, (node) => sidebarTreeDisplayLabel(node, (key) => (key === "tree.sqlServerAgentActivity" ? "Job Activity Monitor" : key)));
+        expect(hits[0]?.children?.[0]?.children?.map((node) => node.type)).toEqual(["sqlserver-agent-activity"]);
+      }
+    },
+    30_000,
+  );
+
+  it("reopens legacy Jobs and isolates each instance and view", async () => {
+    const { queries, connections } = await stores("sqlserver");
+    connections.addEphemeralConnection({ ...connections.getConfig("c")!, id: "b", name: "Second" });
+    const jobs = queries.openSqlServerAgent("c");
+    delete queries.tabs[0]!.sqlServerAgentView;
+    for (const connectionId of ["c", "b"]) {
+      for (const view of ["jobs", "activity"] as const) {
+        const id = queries.openSqlServerAgent(connectionId, view);
+        expect(queries.openSqlServerAgent(connectionId, view)).toBe(id);
+        expect(activeTabSidebarTarget(queries.tabs.find((tab) => tab.id === id))).toEqual({ type: "management", connectionId, nodeType: "sqlserver-agent-" + view });
+      }
+    }
+    const beforeRestore = queries.tabs.map((tab) => tab.id);
+    queries.tabs = restoreOpenTabsPayload({ tabs: serializeOpenTabs(queries.tabs) }).tabs;
+    expect([queries.openSqlServerAgent("c"), queries.openSqlServerAgent("c", "activity"), queries.openSqlServerAgent("b"), queries.openSqlServerAgent("b", "activity")]).toEqual(beforeRestore);
+    expect(queries.openSqlServerAgent("c")).toBe(jobs);
+    expect(new Set(queries.tabs.map((tab) => tab.id)).size).toBe(4);
+    expect(queries.tabs).toHaveLength(4);
+  });
+
   it("reuses one connection-level tab and sends new exact selections without mutating the caller", async () => {
     const { queries } = await stores("oracle");
     const first = { kind: "scheduler" as const, owner: "Owner.One", name: 'Job,"One' };

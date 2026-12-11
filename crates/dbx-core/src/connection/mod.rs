@@ -1639,6 +1639,9 @@ pub async fn connect_mysql_metadata_pool(
         {
             Ok(pool) => Ok((pool, MysqlMode::Bare)),
             Err(err) => {
+                if db::mysql::is_mysql_password_expired_error(&err) {
+                    return Err(err);
+                }
                 let fallback_url = mysql_metadata_fallback_url(config, db_config, host, port);
                 if let Some(fallback_url) = fallback_url {
                     log::info!(
@@ -1690,6 +1693,9 @@ pub async fn connect_mysql_metadata_pool(
             Ok((pool, mode))
         }
         Err(err) => {
+            if db::mysql::is_mysql_password_expired_error(&err) {
+                return Err(err);
+            }
             let fallback_url = mysql_metadata_fallback_url(config, db_config, host, port);
             if let Some(fallback_url) = fallback_url {
                 log::info!(
@@ -4881,6 +4887,59 @@ impl AppState {
         result.map(|_| "SSH tunnel connection successful".to_string())
     }
 
+    /// Resets an expired MySQL account password using a single non-pooled sandbox
+    /// connection (`CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS`) routed through the
+    /// connection's configured transport layers, then cleans up any temporary
+    /// tunnel immediately.
+    pub async fn change_expired_mysql_password(
+        &self,
+        config: &ConnectionConfig,
+        new_password: &str,
+        credential_owner: Option<&str>,
+    ) -> Result<(), String> {
+        if config.db_type != DatabaseType::Mysql {
+            return Err("Expired password reset is currently only supported for MySQL connections".to_string());
+        }
+        if new_password.is_empty() {
+            return Err("New password cannot be empty".to_string());
+        }
+
+        let mut effective_config = config.clone();
+        if effective_config.password.is_empty() && !effective_config.save_password {
+            if let Some(session_password) =
+                self.session_credentials.get(credential_owner.unwrap_or(""), &effective_config.id)
+            {
+                effective_config.password = session_password;
+            }
+        }
+
+        let has_transport_layers = effective_config.has_effective_transport_layers();
+        let tunnel_id = format!("{}:expired-password:{}", effective_config.id, uuid::Uuid::new_v4());
+        let connection_id = if has_transport_layers { tunnel_id.as_str() } else { effective_config.id.as_str() };
+        let prepared = self.connection_endpoint_attempt(connection_id, &effective_config).await?;
+        let result = async {
+            let endpoint = prepared.endpoint?;
+            let (host, port) = (endpoint.host, endpoint.port);
+            let url = connection_url_for_endpoint(&effective_config, &host, port);
+            let connect_timeout = std::time::Duration::from_secs(effective_config.effective_connect_timeout_secs());
+            let old_password = Some(effective_config.password.as_str());
+            db::mysql::change_expired_password(
+                &url,
+                Some(&effective_config.ca_cert_path),
+                old_password,
+                new_password,
+                connect_timeout,
+            )
+            .await
+        }
+        .await;
+
+        if has_transport_layers {
+            self.reset_connection_transport_for_config(connection_id, &effective_config).await;
+        }
+        result
+    }
+
     pub async fn connection_host_port(
         &self,
         connection_id: &str,
@@ -6740,6 +6799,21 @@ impl AppState {
         self.pool_routing_control().detach_pool_by_key(pool_key, replace_agent_runtime).await
     }
 
+    pub(crate) async fn detach_sqlserver_pool_if_current(
+        &self,
+        pool_key: &str,
+        client: &Arc<tokio::sync::Mutex<db::sqlserver::SqlServerClient>>,
+    ) {
+        detach_keepalive_target_if_current(
+            &self.pool_routing_control(),
+            &self.connections,
+            pool_key,
+            &KeepaliveTarget::SqlServer(client.clone()),
+            false,
+        )
+        .await;
+    }
+
     pub(crate) async fn detach_agent_pool_if_current(
         &self,
         pool_key: &str,
@@ -7319,6 +7393,21 @@ impl AppState {
         let pool_key = self.get_or_create_pool(connection_id, database).await?;
         let source = {
             match self.pool_handle(&pool_key).await.as_ref() {
+                Some(PoolKind::SqlServer(client)) => {
+                    let mut client = client.lock().await;
+                    let version = db::sqlserver::execute_query(
+                        &mut client,
+                        "SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')), DB_NAME()",
+                    )
+                    .await?;
+                    let row = version.rows.first().ok_or("Missing SQL Server product version")?;
+                    return Ok(Some(DatabaseConnectionInfo {
+                        product_name: Some("Microsoft SQL Server".into()),
+                        product_version: row.first().and_then(|v| v.as_str()).map(str::to_owned),
+                        current_database: row.get(1).and_then(|v| v.as_str()).map(str::to_owned),
+                        ..Default::default()
+                    }));
+                }
                 Some(PoolKind::Agent(client)) if config.db_type == DatabaseType::MongoDb => {
                     Some(ConnectionDatabaseInfoSource::MongoAgent(client.clone(), database.map(str::to_string)))
                 }

@@ -266,7 +266,6 @@ import {
   isGoToLastPageShortcut,
   isGoToNextPageShortcut,
   isGoToPreviousPageShortcut,
-  isModRShortcut,
   isSaveShortcut,
   isToggleTransposeShortcut,
   matchesShortcut,
@@ -512,7 +511,7 @@ import { runMongoMutation } from "@/lib/sidebar/runMongoSidebarMutation";
 import { dataGridConditionColumnOptions, dataGridConditionIdentifierQuote, dataGridFilterColumns } from "@/lib/dataGrid/dataGridConditionCompletion";
 import { getPlatform, isMacOS } from "@/lib/backend/platform";
 import { appendDebugLog, isDebugLoggingEnabled } from "@/lib/backend/debugLog";
-import { formatShortcut } from "@/lib/editor/shortcutRegistry";
+import { formatShortcut, shortcutsUseSameKeys } from "@/lib/editor/shortcutRegistry";
 import { formatShortcutTooltip } from "@/lib/editor/shortcutDisplay";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { useDataGridColumnFormatter } from "@/composables/useDataGridColumnFormatter";
@@ -6035,9 +6034,15 @@ function addRow() {
   insertRows(1, insertPosition.value);
 }
 
+const gridRefreshShortcut = computed(() => {
+  const shortcuts = settingsStore.editorSettings.shortcuts;
+  // The query result grid receives keydown before the workspace's pane toggle.
+  if (props.tabId && isResultsContext.value && shortcutsUseSameKeys(shortcuts.toggleResultsPane, "Mod+R")) return shortcuts.refreshData;
+  return "Mod+R";
+});
 const refreshToolbarCapability = computed<DataGridToolbarActionCapability>(() => ({
   label: t("grid.refresh"),
-  tooltip: `${t("grid.refresh")} (${shortcutMod}+R)`,
+  tooltip: gridRefreshShortcut.value ? `${t("grid.refresh")} (${formatShortcut(gridRefreshShortcut.value)})` : t("grid.refresh"),
   disabled: isSaving.value,
   loading: props.loading,
   onTrigger: onToolbarRefresh,
@@ -13059,7 +13064,7 @@ async function handleGridActionKeydown(event: KeyboardEvent) {
     return;
   }
   if (!targetAllowsNativeClipboard && handleGridPaginationShortcut(event)) return;
-  if (isModRShortcut(event)) {
+  if (matchesShortcut(event, gridRefreshShortcut.value)) {
     event.preventDefault();
     event.stopPropagation();
     await onToolbarRefresh();
@@ -16902,7 +16907,7 @@ const gridContextMenuItems = computed<CellMenuItem[]>(() => {
         label: t("grid.refresh"),
         action: () => void onToolbarRefresh(),
         icon: RefreshCw,
-        shortcut: "Mod+R",
+        shortcut: gridRefreshShortcut.value,
         disabled: () => isSaving.value,
       },
     ],

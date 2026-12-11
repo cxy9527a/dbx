@@ -42,6 +42,9 @@ mod oracle_type_transport_tests;
 pub mod plugin_metadata;
 #[cfg(test)]
 mod plugin_metadata_tests;
+mod sqlserver_catalog_objects;
+mod sqlserver_linked_directory;
+use sqlserver_linked_directory::{native_linked_server_pool, LINKED_BROWSE_UNSUPPORTED};
 #[cfg(test)]
 mod sqlserver_temporal_ddl_tests;
 #[cfg(all(test, unix))]
@@ -141,7 +144,7 @@ fn clickhouse_metadata_database<'a>(database: &'a str, schema: &'a str) -> &'a s
     }
 }
 
-fn agent_metadata_timeout(config: Option<&ConnectionConfig>) -> Option<Duration> {
+pub(crate) fn agent_metadata_timeout(config: Option<&ConnectionConfig>) -> Option<Duration> {
     let Some(config) = config else {
         return Some(Duration::from_secs(60));
     };
@@ -285,12 +288,36 @@ pub async fn list_sqlserver_linked_servers_core(
     connection_id: &str,
 ) -> Result<Vec<db::LinkedServerInfo>, String> {
     let _metadata_permit = state.acquire_metadata_permit(connection_id, None, DatabaseType::SqlServer, None).await?;
-    let pool_handle = state.pool_handle(connection_id).await;
-    if let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) {
-        let mut client = lock_sqlserver_metadata_client(&client).await?;
-        return db::sqlserver::list_linked_servers(&mut client).await;
+    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+    match pool {
+        PoolKind::SqlServer(client) => {
+            let mut client = lock_sqlserver_metadata_client(&client).await?;
+            db::sqlserver::list_linked_servers(&mut client).await
+        }
+        PoolKind::Agent(client) => {
+            let config = connection_config(state, connection_id).await;
+            let config = config
+                .as_ref()
+                .filter(|config| {
+                    config.db_type == DatabaseType::SqlServer && crate::connection::sqlserver_uses_legacy_driver(config)
+                })
+                .ok_or(LINKED_BROWSE_UNSUPPORTED)?;
+            let mut client = client.lock().await;
+            let result = client
+                .execute_query_with_timeout::<db::QueryResult>(
+                    agent_execute_query_params(
+                        sqlserver_linked_directory::LEGACY_SQL,
+                        None,
+                        None,
+                        QueryExecutionOptions::default(),
+                    ),
+                    agent_metadata_timeout(Some(config)),
+                )
+                .await?;
+            sqlserver_linked_directory::linked_servers(result)
+        }
+        _ => Err(LINKED_BROWSE_UNSUPPORTED.into()),
     }
-    Ok(vec![])
 }
 
 pub async fn get_sqlserver_completion_context_core(
@@ -349,12 +376,9 @@ pub async fn list_sqlserver_linked_server_catalogs_core(
     server: &str,
 ) -> Result<Vec<db::DatabaseInfo>, String> {
     let _metadata_permit = state.acquire_metadata_permit(connection_id, None, DatabaseType::SqlServer, None).await?;
-    let pool_handle = state.pool_handle(connection_id).await;
-    if let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) {
-        let mut client = lock_sqlserver_metadata_client(&client).await?;
-        return db::sqlserver::list_linked_server_catalogs(&mut client, server).await;
-    }
-    Ok(vec![])
+    let client = native_linked_server_pool(state.pool_handle(connection_id).await)?;
+    let mut client = lock_sqlserver_metadata_client(&client).await?;
+    db::sqlserver::list_linked_server_catalogs(&mut client, server).await
 }
 
 pub async fn list_sqlserver_linked_server_schemas_core(
@@ -364,12 +388,9 @@ pub async fn list_sqlserver_linked_server_schemas_core(
     catalog: &str,
 ) -> Result<Vec<String>, String> {
     let _metadata_permit = state.acquire_metadata_permit(connection_id, None, DatabaseType::SqlServer, None).await?;
-    let pool_handle = state.pool_handle(connection_id).await;
-    if let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) {
-        let mut client = lock_sqlserver_metadata_client(&client).await?;
-        return db::sqlserver::list_linked_server_schemas(&mut client, server, catalog).await;
-    }
-    Ok(vec![])
+    let client = native_linked_server_pool(state.pool_handle(connection_id).await)?;
+    let mut client = lock_sqlserver_metadata_client(&client).await?;
+    db::sqlserver::list_linked_server_schemas(&mut client, server, catalog).await
 }
 
 pub async fn list_sqlserver_linked_server_tables_core(
@@ -383,13 +404,9 @@ pub async fn list_sqlserver_linked_server_tables_core(
     offset: Option<usize>,
 ) -> Result<Vec<db::TableInfo>, String> {
     let _metadata_permit = state.acquire_metadata_permit(connection_id, None, DatabaseType::SqlServer, None).await?;
-    let pool_handle = state.pool_handle(connection_id).await;
-    if let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) {
-        let mut client = lock_sqlserver_metadata_client(&client).await?;
-        return db::sqlserver::list_linked_server_tables(&mut client, server, catalog, schema, filter, limit, offset)
-            .await;
-    }
-    Ok(vec![])
+    let client = native_linked_server_pool(state.pool_handle(connection_id).await)?;
+    let mut client = lock_sqlserver_metadata_client(&client).await?;
+    db::sqlserver::list_linked_server_tables(&mut client, server, catalog, schema, filter, limit, offset).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,6 +1192,23 @@ async fn list_tables_core_impl(
     parent_table: Option<&str>,
 ) -> Result<Vec<db::TableInfo>, String> {
     let db_config = connection_config(state, connection_id).await;
+    if db_config.as_ref().is_some_and(|config| config.db_type == DatabaseType::SqlServer) {
+        if let Some(linked) = crate::sql_dialect::parse_sqlserver_linked_schema_ref(schema) {
+            // A provider failure belongs to the linked server, outside local connection recovery.
+            let tables = list_sqlserver_linked_server_tables_core(
+                state,
+                connection_id,
+                &linked.server,
+                &linked.catalog,
+                &linked.schema,
+                filter,
+                None,
+                None,
+            )
+            .await?;
+            return Ok(filter_table_infos(tables, filter, limit, offset, object_types, table_name_filter));
+        }
+    }
     if db_config.as_ref().is_some_and(|config| config.db_type == DatabaseType::OceanbaseOracle) {
         validate_oceanbase_metadata_page(limit, offset)?;
         if limit == Some(0) {
@@ -2155,10 +2189,6 @@ fn object_statistics_owner_filter(schema: &str, exact_identity: bool) -> String 
     }
 }
 
-fn oracle_object_statistics_sql(schema: &str, exact_identity: bool) -> String {
-    oracle_object_statistics_owner_segments_sql(schema, "ALL_SEGMENTS", exact_identity)
-}
-
 fn oracle_object_statistics_dba_segments_sql(schema: &str, exact_identity: bool) -> String {
     oracle_object_statistics_owner_segments_sql(schema, "DBA_SEGMENTS", exact_identity)
 }
@@ -2284,8 +2314,9 @@ fn dameng_object_statistics_rows_only_sql(schema: &str) -> String {
 type ObjectStatisticsAttempt = (&'static str, String, bool);
 
 fn oracle_object_statistics_query_plan(schema: &str, exact_identity: bool) -> Vec<ObjectStatisticsAttempt> {
+    // Oracle ships no ALL_SEGMENTS view — the dictionary only has USER_SEGMENTS
+    // and DBA_SEGMENTS — so the former first attempt raised ORA-00942 everywhere.
     vec![
-        ("all-segments", oracle_object_statistics_sql(schema, exact_identity), true),
         ("dba-segments", oracle_object_statistics_dba_segments_sql(schema, exact_identity), true),
         ("user-segments", oracle_object_statistics_user_segments_sql(schema, exact_identity), false),
         ("rows-and-timestamps", oracle_object_statistics_rows_and_timestamps_sql(schema, exact_identity), true),
@@ -2973,22 +3004,6 @@ async fn list_tables_once(
             return db::victoriametrics_driver::list_tables(&client)
                 .await
                 .map(|tables| filter_table_infos(tables, filter, limit, offset, object_types, table_name_filter));
-        }
-        if let Some(linked) = crate::sql_dialect::parse_sqlserver_linked_schema_ref(schema) {
-            if let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) {
-                let mut client = lock_sqlserver_metadata_client(&client).await?;
-                return db::sqlserver::list_linked_server_tables(
-                    &mut client,
-                    &linked.server,
-                    &linked.catalog,
-                    &linked.schema,
-                    filter,
-                    None,
-                    None,
-                )
-                .await
-                .map(|tables| filter_table_infos(tables, filter, limit, offset, object_types, table_name_filter));
-            }
         }
         if requests_table_objects_only(object_types) && table_name_filter.is_none_or(TableNameFilter::is_empty) {
             if let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) {
@@ -3803,12 +3818,12 @@ mod tests {
         oracle_current_schema_from_query_result, oracle_database_link_name, oracle_database_link_user_sql,
         oracle_identifier_from_query_result, oracle_object_statistics_dba_segments_sql,
         oracle_object_statistics_from_query_result, oracle_object_statistics_rows_only_sql,
-        oracle_object_statistics_sql, oracle_object_statistics_user_segments_sql, oracle_object_type_from_query_result,
-        oracle_object_type_sql, oracle_synonym_target_from_query_result, oracle_synonym_target_sql,
-        oracle_table_comment_sql, oracle_table_comments_sql, presto_like_columns_from_query_result,
-        presto_like_information_schema_columns_sql, presto_like_information_schema_tables_sql,
-        presto_like_tables_from_query_result, reference_key_columns_from_indexes, reference_keys_from_indexes,
-        replace_metadata_runtime, should_append_oracle_style_comment_ddl, should_query_oracle_columns_via_sql_first,
+        oracle_object_statistics_user_segments_sql, oracle_object_type_from_query_result, oracle_object_type_sql,
+        oracle_synonym_target_from_query_result, oracle_synonym_target_sql, oracle_table_comment_sql,
+        oracle_table_comments_sql, presto_like_columns_from_query_result, presto_like_information_schema_columns_sql,
+        presto_like_information_schema_tables_sql, presto_like_tables_from_query_result,
+        reference_key_columns_from_indexes, reference_keys_from_indexes, replace_metadata_runtime,
+        should_append_oracle_style_comment_ddl, should_query_oracle_columns_via_sql_first,
         single_table_comment_from_query_result, split_oracle_database_link, table_comments_from_query_result,
         table_name_filter_matches, tdengine_table_comment_like_pattern, tdengine_table_comment_sql,
         tdengine_table_comments_sql, uses_mongodb_agent_collection_listing, visible_schema_filter,
@@ -4949,10 +4964,12 @@ done
         let oracle = external_driver_statistics_query_plan(ExternalDriverStatisticsDialect::Oracle, "dbx_test", false);
         assert_eq!(
             oracle.iter().map(|(source, ..)| *source).collect::<Vec<_>>(),
-            vec!["all-segments", "dba-segments", "user-segments", "rows-and-timestamps", "rows-only"]
+            vec!["dba-segments", "user-segments", "rows-and-timestamps", "rows-only"]
         );
-        assert_eq!(oracle[0].1, oracle_object_statistics_sql("dbx_test", false));
+        assert_eq!(oracle[0].1, oracle_object_statistics_dba_segments_sql("dbx_test", false));
         assert!(oracle[0].1.contains("t.OWNER = 'DBX_TEST'"));
+        // Oracle has no ALL_SEGMENTS view, so no attempt may reference one.
+        assert!(oracle.iter().all(|(_, sql, _)| !sql.contains("ALL_SEGMENTS")));
 
         let dameng = external_driver_statistics_query_plan(ExternalDriverStatisticsDialect::Dameng, "dbx_test", false);
         assert_eq!(
@@ -7902,24 +7919,20 @@ done
 
     #[test]
     fn oracle_object_statistics_sql_reads_rows_and_segment_bytes() {
-        let sql = oracle_object_statistics_sql("app's", false);
-
-        assert!(sql.contains("ALL_TABLES"));
-        assert!(sql.contains("ALL_OBJECTS"));
-        assert!(sql.contains("TO_CHAR(o.CREATED, 'YYYY-MM-DD HH24:MI:SS') AS CREATED_AT"));
-        assert!(sql.contains("TO_CHAR(o.LAST_DDL_TIME, 'YYYY-MM-DD HH24:MI:SS') AS UPDATED_AT"));
-        assert!(sql.contains("o.OWNER = 'APP''S'"));
-        assert!(sql.contains("o.SUBOBJECT_NAME IS NULL"));
-        assert!(sql.contains("ALL_SEGMENTS"));
-        assert!(sql.contains("ALL_INDEXES"));
-        assert!(sql.contains("ALL_LOBS"));
-        assert!(sql.contains("t.NUM_ROWS"));
-        assert!(sql.contains("OWNER = 'APP''S'"));
-        assert!(sql.contains("t.NESTED = 'NO'"));
-
         let dba_sql = oracle_object_statistics_dba_segments_sql("app's", false);
-        assert!(dba_sql.contains("DBA_SEGMENTS"));
+
+        assert!(dba_sql.contains("ALL_TABLES"));
         assert!(dba_sql.contains("ALL_OBJECTS"));
+        assert!(dba_sql.contains("TO_CHAR(o.CREATED, 'YYYY-MM-DD HH24:MI:SS') AS CREATED_AT"));
+        assert!(dba_sql.contains("TO_CHAR(o.LAST_DDL_TIME, 'YYYY-MM-DD HH24:MI:SS') AS UPDATED_AT"));
+        assert!(dba_sql.contains("o.OWNER = 'APP''S'"));
+        assert!(dba_sql.contains("o.SUBOBJECT_NAME IS NULL"));
+        assert!(dba_sql.contains("DBA_SEGMENTS"));
+        assert!(dba_sql.contains("ALL_INDEXES"));
+        assert!(dba_sql.contains("ALL_LOBS"));
+        assert!(dba_sql.contains("t.NUM_ROWS"));
+        assert!(dba_sql.contains("OWNER = 'APP''S'"));
+        assert!(dba_sql.contains("t.NESTED = 'NO'"));
         assert!(!dba_sql.contains("ALL_SEGMENTS"));
 
         let user_sql = oracle_object_statistics_user_segments_sql("app's", false);
@@ -9414,6 +9427,21 @@ async fn list_objects_once(
             return db::sqlserver::list_objects(&mut client, schema).await.map(unpaged_object_list);
         }
         if let Some(agent_client) = extract_pool!(pool_handle.as_ref(), Agent) {
+            if db_config.as_ref().is_some_and(|c| {
+                c.db_type == DatabaseType::SqlServer && crate::connection::sqlserver_uses_legacy_driver(c)
+            }) && sqlserver_catalog_objects::requested(object_types)
+            {
+                return sqlserver_catalog_objects::legacy_objects(
+                    &agent_client,
+                    database,
+                    schema,
+                    object_types,
+                    filter,
+                    agent_metadata_timeout(db_config.as_ref()),
+                )
+                .await
+                .map(unpaged_object_list);
+            }
             let is_oracle = db_config.as_ref().is_some_and(|config| config.db_type == DatabaseType::Oracle);
             let is_oceanbase = db_config.as_ref().is_some_and(|config| config.db_type == DatabaseType::OceanbaseOracle);
             // Type requests can use the shared Go handler's ROWNUM paging on
@@ -14840,16 +14868,38 @@ async fn get_object_source_once(
         }
         if let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) {
             let mut client = lock_sqlserver_metadata_client(&client).await?;
-            let result =
-                db::sqlserver::execute_query(&mut client, &sqlserver_object_source_sql(schema, name, &object_type))
-                    .await;
+            let catalog_object = sqlserver_catalog_objects::handles(&object_type);
+            let sql = if catalog_object {
+                sqlserver_catalog_objects::source_query(schema, name, &object_type)?
+            } else {
+                sqlserver_object_source_sql(schema, name, &object_type)
+            };
+            let result = db::sqlserver::execute_query(&mut client, &sql).await;
             drop(client);
             if matches!(result.as_ref(), Err(err) if should_discard_pool_after_error(Some(DatabaseType::SqlServer), err))
             {
                 state.remove_pool_by_key(&pool_key).await;
             }
+            if catalog_object {
+                return sqlserver_catalog_objects::source(result?, schema, name, object_type);
+            }
             first_string_cell(result?)?
         } else if let Some(client) = extract_pool!(pool_handle.as_ref(), Agent) {
+            if sqlserver_catalog_objects::handles(&object_type)
+                && db_config.as_ref().is_some_and(|c| {
+                    c.db_type == DatabaseType::SqlServer && crate::connection::sqlserver_uses_legacy_driver(c)
+                })
+            {
+                let sql = sqlserver_catalog_objects::source_query(schema, name, &object_type)?;
+                let result = sqlserver_catalog_objects::legacy_query(
+                    &client,
+                    database,
+                    &sql,
+                    agent_metadata_timeout(db_config.as_ref()),
+                )
+                .await?;
+                return sqlserver_catalog_objects::source(result, schema, name, object_type);
+            }
             if options.is_exact()
                 && matches!(object_type, db::ObjectSourceKind::Trigger)
                 && db_config.as_ref().is_some_and(|config| {
@@ -18037,6 +18087,36 @@ mod ddl_tests {
     }
 
     #[test]
+    fn sqlserver_table_ddl_keeps_catalog_keys_column_checks_and_index_state() {
+        let check = "ALTER TABLE [dbo].[t] WITH NOCHECK ADD CONSTRAINT [ck]]x] CHECK NOT FOR REPLICATION ([x]]y]>(0));";
+        let unique = "CONSTRAINT [uq]]x] UNIQUE CLUSTERED ([x]]y] DESC, [id] ASC)";
+        let pk = "CONSTRAINT [pk] PRIMARY KEY NONCLUSTERED ([id] ASC)";
+        let index = "CREATE UNIQUE NONCLUSTERED INDEX [ix] ON [dbo].[t] ([id] DESC) WHERE [id]>(0);";
+        let disable = "ALTER TABLE [dbo].[t] NOCHECK CONSTRAINT [ck]]x];";
+        let catalog = db::sqlserver::SqlServerTableConstraintDdl {
+            primary_key: Some(pk.into()),
+            unique_constraints: vec![unique.into()],
+            statements: vec![check.into(), index.into()],
+            restore_state: vec![disable.into()],
+            ..Default::default()
+        };
+        let mut id = column("id", "int");
+        id.is_primary_key = true;
+        let ddl = render_sqlserver_table_ddl_details(
+            "dbo",
+            "t",
+            &[id, column("x]y", "int")],
+            &[],
+            &[],
+            None,
+            SqlServerDdlDetails { catalog: Some(&catalog), ..Default::default() },
+        );
+        assert_eq!(ddl.matches("PRIMARY KEY").count(), 1);
+        assert!(ddl.contains(pk) && ddl.contains(unique), "{ddl}");
+        assert!(ddl.ends_with(&format!("{check}\n{index}\n{disable}")), "{ddl}");
+    }
+
+    #[test]
     fn sqlserver_table_ddl_renders_computed_columns_with_their_definition() {
         let mut columns = vec![column("id", "nvarchar(100)"), column("code", "binary(32)")];
         columns[1].is_nullable = false;
@@ -20330,8 +20410,9 @@ async fn build_sqlserver_ddl_with_temporal(
     // The computed-column definitions come from the same metadata query as the
     // columns, so the DDL path reads the richer driver record instead of the
     // flattened `ColumnInfo` (which cannot carry `AS (...) PERSISTED`).
+    let catalog = db::sqlserver::get_table_constraint_ddl(client, schema, table).await?;
+    let schema = catalog.schema.as_str();
     let metadata = db::sqlserver::get_column_metadata(client, schema, table).await?;
-    let indexes = db::sqlserver::list_indexes(client, schema, table).await?;
     let fkeys = db::sqlserver::list_foreign_keys(client, schema, table).await?;
     let table_comment = db::sqlserver::get_table_comment(client, schema, table).await?;
     let temporal =
@@ -20382,10 +20463,11 @@ async fn build_sqlserver_ddl_with_temporal(
         schema,
         table,
         &columns,
-        &indexes,
+        &[],
         &fkeys,
         table_comment.as_deref(),
         SqlServerDdlDetails {
+            catalog: Some(&catalog),
             computed_clauses: Some(&computed_clauses),
             generated_clauses: Some(&generated_clauses),
             temporal: temporal.as_ref(),
@@ -20395,6 +20477,7 @@ async fn build_sqlserver_ddl_with_temporal(
 
 #[derive(Default)]
 struct SqlServerDdlDetails<'a> {
+    catalog: Option<&'a db::sqlserver::SqlServerTableConstraintDdl>,
     computed_clauses: Option<&'a HashMap<String, String>>,
     generated_clauses: Option<&'a HashMap<String, String>>,
     temporal: Option<&'a db::sqlserver::SqlServerTemporalTableMetadata>,
@@ -20474,7 +20557,7 @@ fn render_sqlserver_table_ddl_details(
             ddl.insert_str(0, &format!("-- History table for {parent}\n"));
         }
     }
-    let col_lines: Vec<String> = columns
+    let mut col_lines: Vec<String> = columns
         .iter()
         .map(|c| {
             // A computed column can never have a default, and its `data_type`
@@ -20509,15 +20592,17 @@ fn render_sqlserver_table_ddl_details(
             line
         })
         .collect();
-    ddl.push_str(&col_lines.join(",\n"));
-
-    let pks: Vec<&str> = columns.iter().filter(|c| c.is_primary_key).map(|c| c.name.as_str()).collect();
-    if !pks.is_empty() {
-        ddl.push_str(&format!(
-            ",\n  PRIMARY KEY ({})",
-            pks.iter().map(|k| sqlserver_ident(k)).collect::<Vec<_>>().join(", ")
-        ));
+    if let Some(catalog) = details.catalog {
+        for constraint in catalog.primary_key.iter().chain(&catalog.unique_constraints) {
+            col_lines.push(format!("  {constraint}"));
+        }
+    } else {
+        let pks = columns.iter().filter(|c| c.is_primary_key).map(|c| sqlserver_ident(&c.name)).collect::<Vec<_>>();
+        if !pks.is_empty() {
+            col_lines.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+        }
     }
+    ddl.push_str(&col_lines.join(",\n"));
     for fk_group in group_foreign_keys_by_name(fkeys) {
         let Some(first_fk) = fk_group.first() else {
             continue;
@@ -20610,6 +20695,12 @@ fn render_sqlserver_table_ddl_details(
             "\nCREATE {unique}{idx_type}INDEX {} ON {table_name} ({cols}){include}{filter};",
             sqlserver_ident(&idx.name)
         ));
+    }
+    if let Some(catalog) = details.catalog {
+        for statement in catalog.statements.iter().chain(&catalog.restore_state) {
+            ddl.push('\n');
+            ddl.push_str(statement);
+        }
     }
     ddl
 }

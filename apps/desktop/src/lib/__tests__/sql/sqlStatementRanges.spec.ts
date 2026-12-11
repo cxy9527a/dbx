@@ -671,7 +671,7 @@ describe("splitSqlStatementRanges", () => {
   });
 
   it("treats SQL Server GO lines as batch delimiters", () => {
-    const sql = "SELECT 1\nGO\nSELECT 2;\n  GO 2\nSELECT 3";
+    const sql = "SELECT 1\nGO -- next batch\nSELECT 2;\n  GO 2 -- repeat\nSELECT 3";
     expect(rangeSqlTexts(splitSqlStatementRanges(sql, "sqlserver"))).toEqual(["SELECT 1", "SELECT 2", "SELECT 3"]);
   });
 

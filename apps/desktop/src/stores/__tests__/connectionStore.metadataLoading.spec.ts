@@ -706,6 +706,27 @@ describe("connectionStore metadata loading", () => {
     expect(databaseNode.children?.map((node) => node.type)).toEqual(["schema", "schema", "saved-sql-root"]);
   });
 
+  it("restores a real JDBC schema named like SQL Server security without adding SQL Server shortcuts", async () => {
+    const connection = genericJdbcConnection();
+    const database = "testdb";
+    const scope = { connectionId: connection.id, database };
+    const db: TreeNode = { ...scope, id: `${connection.id}:${database}`, type: "database", label: database };
+    const name = "sqlServerDatabaseUsers.security";
+    const schema: TreeNode = { ...scope, id: `${db.id}:${name}`, type: "schema", schema: name, label: name };
+    const loadSchemaCache = vi.fn().mockResolvedValue(encodeSchemaTreeCache([schema]));
+    vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
+    vi.doMock("@/lib/backend/api", () => ({ checkConnectionHealth: vi.fn().mockResolvedValue(undefined), loadSchemaCache }));
+    const { useConnectionStore } = await import("@/stores/connectionStore");
+    const store = useConnectionStore();
+    store.connections = [connection];
+    store.connectedIds.add(connection.id);
+    store.treeNodes = [db];
+    await store.loadTreeNodeChildren(db);
+    await store.loadTreeNodeChildren(db);
+    expect(loadSchemaCache).toHaveBeenCalledTimes(1);
+    expect(db.children?.filter((child) => child.type !== "saved-sql-root")).toMatchObject([schema]);
+  });
+
   it("loads SunDB tables under the discovered schema instead of the catalog name", async () => {
     // SUNDB's database is a catalog, and the driver matches getTables' schemaPattern
     // literally, so sending the catalog name returned zero rows and the sidebar showed
@@ -4904,8 +4925,98 @@ describe("connectionStore metadata loading", () => {
     await loadPromise;
 
     expect(staleDbNode.children?.length ?? 0).toBe(0);
-    expect(replacementDb.children?.length ?? 0).toBeGreaterThan(0);
+    expect(replacementDb.children?.filter((child) => child.type !== "saved-sql-root")).toMatchObject([
+      { type: "schema", id: `${dbId}:dbo` },
+      { type: "sqlserver-database-security", children: [{ type: "sqlserver-database-users" }, { type: "sqlserver-database-roles" }] },
+    ]);
     expect(store.isTreeNodeChildrenLoaded(dbId)).toBe(true);
+  });
+
+  it.each(["simple", "grouped"] as const)("keeps SQL Server database security consistent across fresh, memory and persisted v4 loads in %s mode", async (display) => {
+    const database = "App:One";
+    const connection = { ...postgresConnection(), id: "sql-1", db_type: "sqlserver" } as ConnectionConfig;
+    const dbId = `${connection.id}:${database}`;
+    const key = `${connection.id}:App%3AOne:sqlserver-schemas-${display}-v4:hide-system`;
+    const listSchemas = vi.fn().mockResolvedValue(["security", "dbo"]);
+    const loadSchemaCache = vi.fn().mockResolvedValue(null);
+    const saveSchemaCache = vi.fn().mockResolvedValue(undefined);
+    vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
+    vi.doMock("@/lib/backend/api", () => ({ listSchemas, loadSchemaCache, saveSchemaCache, checkConnectionHealth: vi.fn().mockResolvedValue(undefined), deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined), listInstalledAgents: vi.fn().mockResolvedValue([]) }));
+    const { useConnectionStore } = await import("@/stores/connectionStore");
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    function fixture(children: TreeNode[] = []) {
+      setActivePinia(createPinia());
+      useSettingsStore().editorSettings.sidebarObjectDisplay = display;
+      const store = useConnectionStore();
+      store.connections = [connection];
+      store.connectedIds.add(connection.id);
+      // The real schema App.One has the same legacy ID as the database [App:One].
+      const other: TreeNode = { id: `${connection.id}:App`, type: "database", label: "App", connectionId: connection.id, database: "App", children: [{ id: dbId, type: "schema", label: "One", connectionId: connection.id, database: "App", schema: "One", children: [] }] };
+      store.treeNodes = [other, { id: dbId, type: "database", label: database, database, connectionId: connection.id, children }];
+      return { store, db: store.treeNodes[1]!, otherSchema: other.children![0]! };
+    }
+    const { db, store, otherSchema } = fixture();
+    await store.loadTreeNodeChildren(db);
+    expect(otherSchema.children).toEqual([]);
+    expect(otherSchema.isLoading).toBeUndefined();
+    const expectedIds = db.children!.map((child) => child.id);
+    const schemas = db.children!.filter((child) => child.type === "schema");
+    expect(schemas.map((child) => child.id)).toEqual([`${dbId}:dbo`, `${dbId}:security`]);
+    const security = db.children!.find((child) => child.type === "sqlserver-database-security")!;
+    expect(security.children).toMatchObject([
+      { type: "sqlserver-database-users", database, connectionId: connection.id },
+      { type: "sqlserver-database-roles", database, connectionId: connection.id },
+    ]);
+    expect(saveSchemaCache).toHaveBeenCalledWith(key, expect.objectContaining({ children: expect.arrayContaining([expect.objectContaining({ id: security.id })]) }));
+    const saved = saveSchemaCache.mock.calls[0][1].children as TreeNode[];
+
+    // Legacy memory snapshot: adding a shortcut must not replace a loaded schema subtree.
+    const dbo = schemas[0]!;
+    dbo.isExpanded = true;
+    dbo.children = [{ id: `${dbo.id}:orders`, type: "table", label: "orders" }];
+    db.children = db.children!.filter((child) => child !== security);
+    await store.loadTreeNodeChildren(db);
+    const restored = db.children!.find((child) => child.id === security.id)!;
+    restored.isExpanded = true;
+    await store.loadTreeNodeChildren(db);
+    expect(db.children!.map((child) => child.id)).toEqual(expectedIds);
+    expect(db.children!.find((child) => child.id === dbo.id)).toBe(dbo);
+    expect(dbo).toMatchObject({ isExpanded: true, children: [{ label: "orders" }] });
+    expect(db.children!.find((child) => child.id === restored.id)).toBe(restored);
+    expect(restored.isExpanded).toBe(true);
+    expect(loadSchemaCache).toHaveBeenCalledTimes(1);
+
+    for (const snapshot of [saved.filter((child) => child.type === "schema"), saved]) {
+      loadSchemaCache.mockResolvedValue(encodeSchemaTreeCache(snapshot));
+      const cached = fixture([dbo, restored]);
+      await cached.store.loadTreeNodeChildren(cached.db);
+      expect(cached.db.children!.map((child) => child.id)).toEqual(expectedIds);
+      expect(cached.db.children!.find((child) => child.id === dbo.id)).toMatchObject({ isExpanded: true, children: [{ label: "orders" }] });
+      expect(cached.db.children!.find((child) => child.id === restored.id)).toMatchObject({ isExpanded: true, children: security.children });
+    }
+    expect(loadSchemaCache.mock.calls).toEqual([[key], [key], [key]]);
+    expect(listSchemas).toHaveBeenCalledTimes(1);
+    expect(saveSchemaCache).toHaveBeenCalledTimes(1);
+
+    const pending = fixture();
+    let releaseCache!: (payload: unknown) => void;
+    loadSchemaCache.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseCache = resolve;
+        }),
+    );
+    const older = pending.store.loadTreeNodeChildren(pending.db);
+    await vi.waitFor(() => expect(loadSchemaCache).toHaveBeenCalledTimes(4));
+    const replacement = { ...pending.db, children: [] } as TreeNode;
+    pending.store.treeNodes = [replacement];
+    listSchemas.mockResolvedValueOnce(["fresh"]);
+    await pending.store.loadTreeNodeChildren(replacement, { force: true });
+    releaseCache(encodeSchemaTreeCache(saved));
+    await older;
+    expect(pending.db.children).toEqual([]);
+    expect(replacement.children?.filter((child) => child.type !== "saved-sql-root").map((child) => child.id)).toEqual([`${dbId}:fresh`, security.id]);
+    expect(listSchemas).toHaveBeenCalledTimes(2);
   });
 
   it("loads custom type members into the current tree node and ignores stale responses", async () => {

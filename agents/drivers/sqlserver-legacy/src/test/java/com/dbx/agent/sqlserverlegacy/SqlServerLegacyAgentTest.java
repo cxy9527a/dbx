@@ -2,11 +2,16 @@ package com.dbx.agent.sqlserverlegacy;
 
 import com.dbx.agent.ConnectParams;
 import com.dbx.agent.ColumnInfo;
+import com.dbx.agent.ExecuteQueryOptions;
 import com.dbx.agent.IndexInfo;
 import com.dbx.agent.ObjectSource;
 import com.dbx.agent.test.TestSupport;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
@@ -18,14 +23,21 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
+import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 class SqlServerLegacyAgentTest {
     @Test
@@ -556,6 +568,101 @@ class SqlServerLegacyAgentTest {
         Assertions.assertFalse(new SqlServerLegacyAgent().supportsConnectionPooling());
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "BackupStartDate,      2024-03-10T02:30:00,     2024-03-10 02:30:00.0",
+        "BackupFinishDate,     2024-11-03T01:30:00.007, 2024-11-03 01:30:00.007",
+        "LastValidRestoreTime, 2024-03-10T02:59:59.003, 2024-03-10 02:59:59.003",
+        "DatabaseCreationDate, 1753-01-01T00:00:00.100, 1753-01-01 00:00:00.1",
+        "ExpirationDate,       9999-12-31T23:59:59.997, 9999-12-31 23:59:59.997",
+        "LastValidRestoreTime,,"
+    })
+    @ResourceLock(Resources.TIME_ZONE)
+    void restoreHeaderQueryPreservesWallClockDatetimes(String label, LocalDateTime source, String expected) {
+        TimeZone previous = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            SqlServerLegacyAgent agent = new SqlServerLegacyAgent();
+            for (int sqlType : new int[]{Types.TIMESTAMP, microsoft.sql.Types.DATETIME}) {
+                List<String> getters = new ArrayList<>();
+                Object actual = queryColumn(agent, label, sqlType, "datetime", (method, args) -> {
+                    getters.add(method.getName());
+                    if (method.getName().equals("getString")) {
+                        // mssql-jdbc 13.6.2 takes this path for datetime text.
+                        return source == null ? null : Timestamp.valueOf(source).toString();
+                    }
+                    Assertions.assertArrayEquals(new Object[]{1, LocalDateTime.class}, args);
+                    return source;
+                });
+                Assertions.assertEquals(expected, actual);
+                Assertions.assertEquals(List.of("getObject"), getters);
+            }
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    void otherColumnsAndSqlServer2000KeepTheirDriverText() {
+        SqlServerLegacyAgent agent = new SqlServerLegacyAgent();
+        assertStringColumn(agent, "CreatedAt", Types.TIMESTAMP, "datetime", "2024-03-10 03:30:00.0");
+        assertStringColumn(agent, "BackupFinishDate", Types.TIMESTAMP, "datetime2", "2024-01-01 02:30:00.1200000");
+        String offset = "2024-11-03 01:30:00.1234567 -04:00";
+        assertStringColumn(agent, "BackupStartDate", microsoft.sql.Types.DATETIMEOFFSET, "datetimeoffset", offset);
+        assertStringColumn(agent, "LastValidRestoreTime", Types.TIMESTAMP_WITH_TIMEZONE, "datetimeoffset", offset);
+        assertStringColumn(agent, "ExpirationDate", Types.DATE, "date", "2024-03-10");
+        assertStringColumn(agent, "BackupStartDate", Types.BINARY, "timestamp", "00000000000000AB");
+
+        setSqlServer2000Mode(agent, true);
+        assertStringColumn(agent, "BackupStartDate", Types.TIMESTAMP, "datetime", "2024-03-10 02:30:00.003");
+    }
+
+    @Test
+    void unsupportedTypedGetterFailsTheHeaderReadWithTheColumnName() {
+        for (Throwable unsupported : List.of(new SQLFeatureNotSupportedException(), new AbstractMethodError())) {
+            RuntimeException error = Assertions.assertThrows(RuntimeException.class, () ->
+                queryColumn(new SqlServerLegacyAgent(), "BackupStartDate", Types.TIMESTAMP, "datetime", (method, args) -> {
+                    Assertions.assertEquals("getObject", method.getName());
+                    throw unsupported;
+                }));
+            Assertions.assertTrue(error.getMessage().contains("BackupStartDate"));
+            Assertions.assertSame(unsupported, error.getCause().getCause());
+        }
+    }
+
+    private static void assertStringColumn(SqlServerLegacyAgent agent, String label, int sqlType, String typeName, String text) {
+        Assertions.assertEquals(text, queryColumn(agent, label, sqlType, typeName, (method, args) -> {
+            Assertions.assertEquals("getString", method.getName());
+            return text;
+        }));
+    }
+
+    private static Object queryColumn(SqlServerLegacyAgent agent, String label, int sqlType, String typeName, MethodHandler getter) {
+        ResultSetMetaData metadata = proxy(ResultSetMetaData.class, (method, args) -> switch (method.getName()) {
+            case "getColumnCount" -> 1;
+            case "getColumnLabel" -> label;
+            case "getColumnType" -> sqlType;
+            case "getColumnTypeName" -> typeName;
+            default -> defaultValue(method.getReturnType());
+        });
+        AtomicBoolean firstRow = new AtomicBoolean(true);
+        ResultSet rows = proxy(ResultSet.class, (method, args) -> switch (method.getName()) {
+            case "next" -> firstRow.getAndSet(false);
+            case "getMetaData" -> metadata;
+            case "getString", "getObject", "getTimestamp" -> getter.handle(method, args);
+            default -> defaultValue(method.getReturnType());
+        });
+        Statement statement = proxy(Statement.class, (method, args) -> switch (method.getName()) {
+            case "execute" -> true;
+            case "getResultSet" -> rows;
+            default -> defaultValue(method.getReturnType());
+        });
+        TestSupport.setPrivateConnection(agent, proxy(Connection.class, (method, args) ->
+            method.getName().equals("createStatement") ? statement : defaultValue(method.getReturnType())));
+        return agent.executeQuery("RESTORE HEADERONLY FROM DISK = N'fixture.bak'", null, new ExecuteQueryOptions(1, null, 5))
+            .getRows().getFirst().getFirst();
+    }
+
     @Test
     void sqlServer2000AllNulCharacterPaddingBecomesEmptyString() {
         Assertions.assertEquals(
@@ -1071,6 +1178,49 @@ class SqlServerLegacyAgentTest {
 
     private interface MethodHandler {
         Object handle(Method method, Object[] args) throws Throwable;
+    }
+
+    @Test
+    void sqlServer2000TableDdlReturnsColumnsAndReportsPartialConstraints() {
+        var agent = new SqlServerLegacyAgent();
+        setSqlServer2000Mode(agent, true);
+        TestSupport.setPrivateConnection(agent, sqlServer2000CommentConnection(List.of(), List.of(), null));
+        String ddl = agent.getTableDdl("dbo", "USERS");
+        Assertions.assertTrue(ddl.startsWith("-- Partial JDBC DDL:"), ddl);
+        Assertions.assertTrue(ddl.contains("CREATE TABLE \"dbo\".\"USERS\"") && ddl.contains("\"ID\" int"), ddl);
+    }
+
+    private static final Map<String, Integer> DDL_LABELS = Map.of(
+        "KIND", 0, "NAME", 1, "DEFINITION", 2, "RESTORE_STATE", 3);
+
+    @Test
+    void tableDdlPreservesColumnChecksKeysIndexesAndEnforcement() throws SQLException {
+        List<ColumnInfo> columns = List.of(new ColumnInfo("a]b", "int", false, null, true));
+        String check = "ALTER TABLE [dbo].[t] WITH NOCHECK ADD CONSTRAINT [ck]]a] CHECK NOT FOR REPLICATION ([a]]b] > 0);";
+        String key = "CONSTRAINT [uq] UNIQUE CLUSTERED ([a]]b] DESC)";
+        String pk = "CONSTRAINT [pk] PRIMARY KEY NONCLUSTERED ([a]]b] ASC)";
+        String index = "CREATE UNIQUE NONCLUSTERED INDEX [ix] ON [dbo].[t] ([a]]b] DESC) WHERE [a]]b] > 1;";
+        String disable = "ALTER TABLE [dbo].[t] NOCHECK CONSTRAINT [ck]]a];";
+        ResultSet rows = metadataResultSet(List.of(
+            Arrays.asList("TABLE", "t", "dbo", null), Arrays.asList("CHECK", "ck]a", check, disable),
+            Arrays.asList("PRIMARY KEY", "pk", pk, null), Arrays.asList("UNIQUE", "uq", key, null),
+            Arrays.asList("INDEX", "ix", index, null)), DDL_LABELS);
+        String ddl = SqlServerLegacyAgent.renderCatalogDdl("dbo", "t", columns, List.of(), rows);
+        Assertions.assertTrue(ddl.contains(pk) && ddl.contains(key), ddl);
+        Assertions.assertFalse(ddl.contains("PRIMARY KEY ("), ddl);
+        Assertions.assertTrue(ddl.endsWith(check + "\n" + index + "\n" + disable), ddl);
+    }
+
+    @Test
+    void tableDdlReportsHiddenDefinitionsAndUsesSql2005CatalogColumns() {
+        ResultSet rows = metadataResultSet(List.of(Arrays.asList("CHECK", "hidden", null, null)), DDL_LABELS);
+        SQLException error = Assertions.assertThrows(SQLException.class,
+            () -> SqlServerLegacyAgent.renderCatalogDdl("dbo", "t", List.of(), List.of(), rows));
+        Assertions.assertTrue(error.getMessage().contains("CHECK hidden"));
+        String older = SqlServerLegacyAgent.constraintDdlSql(9);
+        Assertions.assertFalse(older.contains("i.has_filter") || older.contains("i.filter_definition"));
+        Assertions.assertTrue(older.contains("sys.check_constraints") && older.contains("is_descending_key"));
+        Assertions.assertTrue(SqlServerLegacyAgent.constraintDdlSql(10).contains("i.filter_definition"));
     }
 
     @Test

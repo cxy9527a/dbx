@@ -3240,7 +3240,7 @@ function supportsSqlServerGoCommands(databaseType?: DatabaseType): boolean {
 
 function isSqlServerGoLine(sql: string, pos: number): boolean {
   const lineEnd = findLineEnd(sql, pos);
-  return /^go(?:\s+\d+)?$/i.test(sql.slice(pos, lineEnd).trim());
+  return /^go(?:\s+\d+)?(?:\s*--.*)?$/i.test(sql.slice(pos, lineEnd).trim());
 }
 
 function startsDelimiterCommand(sql: string, pos: number): boolean {

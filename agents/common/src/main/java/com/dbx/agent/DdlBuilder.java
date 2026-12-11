@@ -103,6 +103,16 @@ public final class DdlBuilder {
         String tableComment,
         boolean defaultBeforeNotNull
     ) {
+        return buildTableDdl(schema, table, columns, indexes, foreignKeys, checkConstraints, useBacktick,
+            includeColumnComments, tableComment, defaultBeforeNotNull, null);
+    }
+
+    public static String buildTableDdl(
+        String schema, String table, List<ColumnInfo> columns, List<IndexInfo> indexes,
+        List<ForeignKeyInfo> foreignKeys, List<CheckConstraintInfo> checkConstraints,
+        boolean useBacktick, boolean includeColumnComments, String tableComment, boolean defaultBeforeNotNull,
+        String primaryKeyDefinition
+    ) {
         String tableRef = qualifiedName(schema, table, useBacktick);
         List<String> columnLines = new ArrayList<>();
         for (ColumnInfo column : columns) {
@@ -151,7 +161,9 @@ public final class DdlBuilder {
                 }
             }
         }
-        if (!primaryKeys.isEmpty()) {
+        if (primaryKeyDefinition != null) {
+            columnLines.add("  " + primaryKeyDefinition);
+        } else if (!primaryKeys.isEmpty()) {
             columnLines.add("  PRIMARY KEY (" + join(primaryKeys, ", ") + ")");
         }
 

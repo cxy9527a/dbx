@@ -4041,6 +4041,7 @@ mod tests {
                 primary_key_change: None,
                 oracle_foreign_key_changes: None,
                 oracle_constraint_changes: None,
+                sql_server_constraints: None,
             });
         assert_eq!(create.warnings, Vec::<String>::new());
         assert_eq!(

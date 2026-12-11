@@ -162,6 +162,7 @@ import { buildColumnSelectTemplate, buildTableDeleteTemplate, buildTableInsertTe
 import SqlTemplateInsertRowsDialog from "@/components/sidebar/SqlTemplateInsertRowsDialog.vue";
 import { joinExportedDdls } from "@/lib/export/ddlExport";
 import { qualifiedTableName } from "@/lib/table/tableSelectSql";
+import { buildSqlServerSelectTopRowsSql, SQLSERVER_EDIT_TOP_ROW_OPTIONS, SQLSERVER_SELECT_TOP_ROW_OPTIONS } from "@/lib/table/sqlServerTopRows";
 import { driverStoreFocusForInstallError } from "@/lib/connection/agentDriverInstallHint";
 import {
   canCreateConnectionNamespace,
@@ -193,6 +194,7 @@ import {
   isDirectNavigationTreeNode,
   isDocumentBrowserTreeNode,
   isRepeatableNavigationTreeNode,
+  isSqlServerDatabasePrincipalShortcut,
   objectBrowserFilterForGroupNode,
   objectSourceTargetForTreeNode,
   packageMemberFocusForTreeNode,
@@ -308,7 +310,7 @@ import { buildConnectionUrlCopy, CONNECTION_URL_COPY_WITH_PASSWORD_FORMATS, conn
 import { rankSavedSqlHistory, type SavedSqlHistoryScope } from "@/lib/savedSql/savedSqlHistory";
 import { savedSqlClipboardFileIds, savedSqlPasteTargetForNode } from "@/lib/savedSql/savedSqlClipboard";
 import { exportSavedSqlFileContent } from "@/lib/savedSql/savedSqlExport";
-import { isSqlServerLinkedNode } from "@/lib/database/sqlServerLinkedServers";
+import { hasLinkedDirectoryError, isSqlServerLinkedNode } from "@/lib/database/sqlServerLinkedServers";
 import { supportsSqlServerSecurity } from "@/lib/database/sqlServerSecurity";
 import { isSqlServerSecurityFolderType, sqlServerSecurityGroupKind } from "@/lib/sidebar/treeNodeGroup";
 import { flattenTree } from "@/composables/useFlatTree";
@@ -537,6 +539,18 @@ const props = defineProps<{
 const SidebarBatchConnectionTestDialog = defineAsyncComponent(() => import("./SidebarBatchConnectionTestDialog.vue"));
 const ModelGenerateDialog = defineAsyncComponent(() => import("@/components/generate/ModelGenerateDialog.vue"));
 const OracleTableGrantsDialog = defineAsyncComponent(() => import("@/components/objects/OracleTableGrantsDialog.vue"));
+const SqlServerDatabasePropertiesDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerDatabasePropertiesDialog.vue"));
+const SqlServerErrorLogDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerErrorLogDialog.vue"));
+const SqlServerIndexMaintenanceDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerIndexMaintenanceDialog.vue"));
+const SqlServerQueryStoreDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerQueryStoreDialog.vue"));
+const SqlServerPerformanceDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerPerformanceDialog.vue"));
+const SqlServerDatabaseUsersDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerDatabaseUsersDialog.vue"));
+const sqlServerDatabasePropertiesTarget = shallowRef<{ connectionId: string; database: string } | null>(null);
+const sqlServerQueryStoreTarget = shallowRef<{ connectionId: string; database: string } | null>(null);
+const sqlServerIndexMaintenanceTarget = shallowRef<{ connectionId: string; database: string; schema?: string; table: string } | null>(null);
+const sqlServerErrorLogConnectionId = ref<string | null>(null);
+const sqlServerPerformanceConnectionId = ref<string | null>(null);
+const sqlServerDatabaseUsersTarget = shallowRef<{ connectionId: string; database: string; initialKind: "user" | "role" } | null>(null);
 const modelGenerationTarget = shallowRef<TreeNode | null>(null);
 const oracleTableGrantsTarget = shallowRef<{ connectionId: string; database: string; schema: string; tableName: string; catalog?: string } | null>(null);
 function openModelGeneration() {
@@ -1006,6 +1020,12 @@ async function openDirectNavigationNode(node: TreeNode, requestId: number) {
   const isEtcdNavigation = node.type === "etcd-root" || node.type === "etcd-dashboard" || node.type === "etcd-access-control";
   await connectionStore.ensureConnected(node.connectionId, isNacosNavigation || isEtcdNavigation ? { verifyHealth: false } : undefined);
   if (!isCurrentNavigationRequest(requestId)) return;
+  if (node.type === "database" || isSqlServerDatabasePrincipalShortcut(node.type)) {
+    if (node.database && connectionStore.getConfig(node.connectionId)?.db_type === "sqlserver") {
+      sqlServerDatabaseUsersTarget.value = { connectionId: node.connectionId, database: node.database, initialKind: node.type === "sqlserver-database-roles" ? "role" : "user" };
+    }
+    return;
+  }
   if (node.type === "redis-db" && node.database !== undefined) {
     const alias = connectionStore.getRedisDatabaseAlias(node.connectionId, node.database);
     const databaseLabel = alias ? `db${node.database} · ${alias}` : `db${node.database}`;
@@ -1035,10 +1055,24 @@ async function openDirectNavigationNode(node: TreeNode, requestId: number) {
     queryStore.createTab(node.connectionId, "default", t("meilisearch.systemManagement"), "meilisearch-system");
   } else if (node.type === "dameng-job-admin") {
     queryStore.openDamengJobAdmin(node.connectionId);
+  } else if (node.type === "sqlserver-agent-jobs" || node.type === "sqlserver-agent-activity") {
+    queryStore.openSqlServerAgent(node.connectionId, node.type === "sqlserver-agent-jobs" ? "jobs" : "activity");
   } else if (node.type === "database-job-admin") {
     queryStore.openDatabaseJobAdmin(node.connectionId);
   } else if (node.type === "postgres-aggregate-functions") {
     await openPostgresAggregateFunctions(node, requestId);
+  }
+}
+
+async function navigateDirectly(node: TreeNode, requestId = beginNavigationRequest()) {
+  try {
+    await openDirectNavigationNode(node, requestId);
+  } catch (e: any) {
+    if (!isCurrentNavigationRequest(requestId)) return;
+    const errMsg = e?.message || String(e);
+    if (errMsg.includes(CONNECTION_ATTEMPT_CANCELLED_MESSAGE)) return;
+    toastConnectFailed(node.connectionId, e);
+    openDriverStoreForInstallError(errMsg, node);
   }
 }
 
@@ -1069,16 +1103,8 @@ async function toggle(requestId = beginNavigationRequest()) {
     connectionStore.activeConnectionId = node.connectionId;
   }
   const treeLoadSearchOptions = sidebarTreeContext?.getTreeLoadSearchOptions?.(node);
-  if (node.type === "redis-db" || isDirectNavigationTreeNode(node.type)) {
-    try {
-      await openDirectNavigationNode(node, requestId);
-    } catch (e: any) {
-      if (!isCurrentNavigationRequest(requestId)) return;
-      const errMsg = e?.message || String(e);
-      if (errMsg.includes(CONNECTION_ATTEMPT_CANCELLED_MESSAGE)) return;
-      toastConnectFailed(node.connectionId, e);
-      openDriverStoreForInstallError(errMsg, node);
-    }
+  if (node.type === "redis-db" || node.type === "sqlserver-agent-jobs" || node.type === "sqlserver-agent-activity" || isDirectNavigationTreeNode(node.type)) {
+    await navigateDirectly(node, requestId);
     return;
   }
   if (isSqlServerSecurityFolderType(node.type)) {
@@ -1142,7 +1168,7 @@ async function toggle(requestId = beginNavigationRequest()) {
     return;
   }
 
-  if (node.type === "group-partitions") {
+  if (node.type === "group-partitions" || node.type === "sqlserver-agent" || node.type === "sqlserver-database-security") {
     node.isExpanded = !node.isExpanded;
     if (!node.isExpanded) collapseSubtreeDescendants(node);
     emitNodeToggled(node, wasExpanded);
@@ -1394,7 +1420,7 @@ async function toggle(requestId = beginNavigationRequest()) {
       await connectionStore.loadDorisCatalogDatabases(node, treeLoadSearchOptions);
     } else if (node.type === "schema" && node.connectionId && hasTreeNodeDatabaseContext(node) && schemaNodeHasLoadableName(effectiveDatabaseTypeForConnection(connectionStore.getConfig(node.connectionId)), node.schema)) {
       await connectionStore.loadTables(node.connectionId, node.database, node.schema, treeLoadSearchOptions);
-    } else if (node.type === "oracle-db-links") {
+    } else if (node.type === "oracle-db-links" || node.type === "sqlserver-server-objects") {
       await connectionStore.loadTreeNodeChildren(node, treeLoadSearchOptions);
     } else if (node.type === "linked-server-root" && node.connectionId) {
       await connectionStore.loadSqlServerLinkedServers(node.connectionId, treeLoadSearchOptions);
@@ -1430,6 +1456,7 @@ async function toggle(requestId = beginNavigationRequest()) {
   } catch (e: any) {
     if (!isCurrentNavigationRequest(requestId)) return;
     if (!wasExpanded) node.isExpanded = false;
+    if (hasLinkedDirectoryError(findSidebarActionTarget(connectionStore.treeNodes, node))) return;
     const errMsg = e?.message || String(e);
     if (errMsg.includes(CONNECTION_ATTEMPT_CANCELLED_MESSAGE)) return;
     toastConnectFailed(node.connectionId, e);
@@ -2476,6 +2503,18 @@ async function openProcessList() {
   }
 }
 
+async function openSqlServerAgent() {
+  const node = activeNode.value;
+  if (!node.connectionId) return;
+  try {
+    await connectionStore.ensureConnected(node.connectionId);
+    connectionStore.activeConnectionId = node.connectionId;
+    queryStore.openSqlServerAgent(node.connectionId);
+  } catch (e: any) {
+    toastConnectFailed(node.connectionId, e);
+  }
+}
+
 async function openSqlServerActivityTrace() {
   const node = activeNode.value;
   if (!node.connectionId) return;
@@ -2486,6 +2525,20 @@ async function openSqlServerActivityTrace() {
   } catch (e: any) {
     toastConnectFailed(node.connectionId, e);
   }
+}
+
+function openSqlServerLinkedServerProperties() {
+  // A menu can outlive the server it was built for. Never open from its snapshot.
+  const live = findSidebarActionTarget(connectionStore.treeNodes, activeNode.value);
+  if (live?.type !== "linked-server" || !live.connectionId || !live.linkedServer) return;
+  connectionStore.sqlServerLinkedServerSource = { connectionId: live.connectionId, server: live.linkedServer };
+}
+
+function openNewSqlServerLinkedServer() {
+  const live = findSidebarActionTarget(connectionStore.treeNodes, activeNode.value);
+  if (!live?.connectionId || (live.type !== "linked-server-root" && live.type !== "connection")) return;
+  if (connectionStore.getConfig(live.connectionId)?.db_type !== "sqlserver") return;
+  connectionStore.sqlServerLinkedServerSource = { connectionId: live.connectionId, server: null };
 }
 
 async function openServerDashboard() {
@@ -2568,6 +2621,21 @@ function openDataImmediately(node: TreeNode = activeNode.value) {
 
 function openDataInNewTabImmediately(node: TreeNode = activeNode.value) {
   emit("open-data", node, false, "new-tab", (target, request) => openData(target, request, "new-tab"));
+}
+
+function openSqlServerSelectTopRows(node: TreeNode, limit: number) {
+  if (!node.connectionId || !node.database) return;
+  const table = qualifiedTableName({
+    databaseType: "sqlserver",
+    database: node.database,
+    schema: node.schema,
+    tableName: node.label,
+    // A two-part name still selects the clicked schema when the database prefix is off.
+    includeDatabaseName: settingsStore.editorSettings.generateSqlIncludeDatabaseName || undefined,
+  });
+  const sql = buildSqlServerSelectTopRowsSql(table, limit);
+  const title = t("contextMenu.sqlServerTopRowsCount", { count: limit });
+  queryStore.createTab(node.connectionId, node.database, title, "query", node.schema, sql, node.catalog, { forceNew: true, forceWordWrap: true, schemaQualifiesSql: true });
 }
 
 function shouldOpenQueryOnActivation(node: TreeNode): boolean {
@@ -3146,6 +3214,7 @@ async function refresh() {
   try {
     await connectionStore.refreshTreeNode(node);
   } catch (e: any) {
+    if (hasLinkedDirectoryError(findSidebarActionTarget(connectionStore.treeNodes, node))) return;
     toastConnectFailed(node.connectionId, e);
     openDriverStoreForInstallError(e?.message || String(e), node);
   }
@@ -3600,12 +3669,6 @@ function openObjectSourceDialog(initialEditing: boolean, viewPackageBody = false
     return;
   }
   emit("open-object-source", sourceNode, initialEditing, initialSection);
-}
-
-function openProcedureExecution() {
-  const node = activeNode.value;
-  if (node.type !== "procedure" || !node.connectionId || !node.database) return;
-  emit("open-procedure", node);
 }
 
 async function openDatabaseObjectDependencies() {
@@ -8228,7 +8291,27 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
       items.push({ sidebarActionId: "contextMenu.processList", label: t(currentDatabaseType() === "xugu" ? "processList.transactionTitle" : "contextMenu.processList"), action: openProcessList, icon: Activity });
     }
     if (currentDatabaseType() === "sqlserver") {
+      items.push({ sidebarActionId: "contextMenu.sqlServerAgent", label: t("tree.sqlServerAgent"), action: openSqlServerAgent, icon: CalendarClock });
       items.push({ sidebarActionId: "contextMenu.sqlServerTrace", label: t("contextMenu.sqlServerTrace"), action: openSqlServerActivityTrace, icon: Activity });
+      const connectionId = node.connectionId;
+      if (connectionId) {
+        items.push({
+          sidebarActionId: "contextMenu.sqlServerErrorLog",
+          label: t("contextMenu.sqlServerErrorLog"),
+          action: () => {
+            sqlServerErrorLogConnectionId.value = connectionId;
+          },
+          icon: ScrollText,
+        });
+        items.push({
+          sidebarActionId: "contextMenu.sqlServerPerformance",
+          label: t("contextMenu.sqlServerPerformance"),
+          action: () => {
+            sqlServerPerformanceConnectionId.value = connectionId;
+          },
+          icon: Gauge,
+        });
+      }
       if (canOpenSqlServerMaintenance(node)) {
         items.push({ sidebarActionId: "sqlServerMaintenance.restore", label: t("sqlServerMaintenance.restore"), action: () => openSqlServerMaintenance("restore"), icon: Download });
         items.push({ sidebarActionId: "sqlServerMaintenance.attach", label: t("sqlServerMaintenance.attach"), action: () => openSqlServerMaintenance("attach"), icon: PackageOpen });
@@ -8616,6 +8699,28 @@ function buildDatabaseSidebarMenu(context: SidebarMenuFactoryContext): boolean {
     if (node.type === "database" && canOpenSqlServerMaintenance(node)) {
       items.push({ sidebarActionId: "sqlServerMaintenance.backup", label: t("sqlServerMaintenance.backup"), action: () => openSqlServerMaintenance("backup"), icon: Package });
     }
+    if (node.type === "database" && node.connectionId && node.database && currentDatabaseType() === "sqlserver" && !isSqlServerLinkedNode(node)) {
+      const target = { connectionId: node.connectionId, database: node.database };
+      items.push({
+        sidebarActionId: "contextMenu.sqlServerDatabaseProperties",
+        label: t("contextMenu.sqlServerDatabaseProperties"),
+        action: () => {
+          sqlServerDatabasePropertiesTarget.value = target;
+        },
+        icon: Wrench,
+      });
+      items.push({
+        sidebarActionId: "contextMenu.sqlServerQueryStore",
+        label: t("contextMenu.sqlServerQueryStore"),
+        action: () => {
+          sqlServerQueryStoreTarget.value = target;
+        },
+        icon: Gauge,
+      });
+    }
+    if (node.type === "database" && node.connectionId && node.database && connectionStore.getConfig(node.connectionId)?.db_type === "sqlserver") {
+      items.push({ sidebarActionId: "sqlServerDatabaseUsers.manage", label: t("sqlServerDatabaseUsers.manage"), action: () => navigateDirectly(activeNode.value), icon: UsersRound });
+    }
     // Native dexp/dimp (.dmp) shortcut — Dameng only; the dialog guides the user
     // to the client bin-dir setting when the tools are not installed.
     if (currentDatabaseType() === "dameng") {
@@ -8987,6 +9092,9 @@ function buildObjectSidebarMenu(context: SidebarMenuFactoryContext): boolean {
   const sourceTarget = objectSourceTargetForTreeNode(node);
   const { connectionId, database, catalog } = node;
   const isPackageMember = (node.type === "procedure" || node.type === "function") && node.parentType === "package" && !!node.parentName;
+  if (connectionId && database && databaseTypeForNode(node) === "sqlserver" && (node.type === "procedure" || node.type === "function" || node.type === "trigger")) {
+    items.push({ sidebarActionId: "contextMenu.exportStructure", label: t("contextMenu.exportStructure"), action: exportStructure, icon: FileCode });
+  }
   if (connectionId && database && sourceTarget && !isPackageMember && supportsOracleObjectExport(databaseTypeForNode(node), sourceTarget.objectType)) {
     items.push({
       label: t("contextMenu.exportObjectDdl"),
@@ -9059,6 +9167,41 @@ function buildObjectSidebarMenu(context: SidebarMenuFactoryContext): boolean {
       shortcut: shortcutOpenDataInNewTab.value,
     });
     if (node.type === "table") {
+      if (connectionId && database && currentDatabaseType() === "sqlserver" && !isSqlServerLinkedNode(node)) {
+        const target = { connectionId, database, schema: node.schema, table: node.objectName || node.label };
+        const tableNode = createSidebarActionTarget({ ...node, label: target.table });
+        items.push({
+          sidebarActionId: "contextMenu.sqlServerSelectTop",
+          label: t("contextMenu.sqlServerSelectTop"),
+          icon: ListFilter,
+          children: SQLSERVER_SELECT_TOP_ROW_OPTIONS.map((limit) => ({
+            label: t("contextMenu.sqlServerTopRowsCount", { count: limit }),
+            action: () => openSqlServerSelectTopRows(tableNode, limit),
+          })),
+        });
+        if (!connectionIsEffectivelyReadOnly(connectionStore.getConfig(connectionId))) {
+          items.push({
+            sidebarActionId: "contextMenu.sqlServerEditTop",
+            label: t("contextMenu.sqlServerEditTop"),
+            icon: Pencil,
+            children: SQLSERVER_EDIT_TOP_ROW_OPTIONS.map((pageLimit) => ({
+              label: t("contextMenu.sqlServerTopRowsCount", { count: pageLimit }),
+              action: () => {
+                if (connectionIsEffectivelyReadOnly(connectionStore.getConfig(connectionId))) return;
+                emit("open-data", tableNode, false, "new-tab", (row, request) => openData(row, request, "new-tab", { pageLimit }));
+              },
+            })),
+          });
+        }
+        items.push({
+          sidebarActionId: "contextMenu.sqlServerIndexMaintenance",
+          label: t("contextMenu.sqlServerIndexMaintenance"),
+          action: () => {
+            sqlServerIndexMaintenanceTarget.value = target;
+          },
+          icon: Wrench,
+        });
+      }
       items.push({
         sidebarActionId: "contextMenu.viewDdl",
         label: t("contextMenu.viewDdl"),
@@ -9357,8 +9500,10 @@ function buildObjectSidebarMenu(context: SidebarMenuFactoryContext): boolean {
         icon: Play,
       });
     }
-    if (node.type === "procedure" && !isPackageMember) {
-      items.push({ label: t("contextMenu.executeProcedure"), action: openProcedureExecution, icon: Play });
+    if (connectionId && database && !isPackageMember && (node.type === "procedure" || (currentDatabaseType() === "sqlserver" && !isSqlServerLinkedNode(node)))) {
+      const target = createSidebarActionTarget(node);
+      const actionId = node.type === "procedure" ? "contextMenu.executeProcedure" : "contextMenu.executeFunction";
+      items.push({ sidebarActionId: actionId, label: t(actionId), action: () => emit("open-procedure", target), icon: Play });
     }
     if (!isPackageMember && currentDatabaseType() === "xugu" && buildXuguCompileSql({ objectType: node.type, schema: node.schema, name: node.objectName || node.label })) {
       items.push({ label: t("contextMenu.compileObject"), action: compileXuguObject, icon: Wrench });
@@ -9769,6 +9914,12 @@ function treeItemMenuItems(): ContextMenuItem[] {
     });
     if (hasTypeMenu.value || node.type === "saved-sql-root" || node.type === "oracle-db-links") items.push({ label: "", separator: true });
   }
+  if (node.type === "linked-server" && node.connectionId && node.linkedServer) {
+    items.push({ sidebarActionId: "contextMenu.sqlServerLinkedServerProperties", label: t("contextMenu.sqlServerLinkedServerProperties"), action: openSqlServerLinkedServerProperties, icon: Settings2 });
+  }
+  if (node.connectionId && (node.type === "linked-server-root" || (node.type === "connection" && currentDatabaseType() === "sqlserver"))) {
+    items.push({ sidebarActionId: "contextMenu.sqlServerNewLinkedServer", label: t("contextMenu.sqlServerNewLinkedServer"), action: openNewSqlServerLinkedServer, icon: Plus });
+  }
   const factoryContext: SidebarMenuFactoryContext = {
     node,
     items,
@@ -10073,8 +10224,15 @@ function handleRowDoubleClick(node: TreeNode, event: MouseEvent) {
 }
 
 function handleRowKeydown(node: TreeNode, event: KeyboardEvent) {
-  beginNavigationRequest();
   activateRuntimeNode(node);
+  if (isSqlServerDatabasePrincipalShortcut(node.type) && event.key === "Enter" && !event.isComposing && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    if ((!isSelected.value && !isMultiSelected.value) || isEditableShortcutTarget(event.target)) return;
+    if (!event.repeat) runRowClickAction(1);
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  beginNavigationRequest();
   onKeydown(event);
 }
 
@@ -10150,6 +10308,69 @@ defineExpose({
   <ModelGenerateDialog v-if="modelGenerationTarget" :key="modelGenerationTarget.id" :target="modelGenerationTarget" @close="modelGenerationTarget = null" />
   <SqlTemplateInsertRowsDialog v-model:open="insertTemplateRowsOpen" @confirm="confirmInsertTemplateRows" />
   <OracleTableGrantsDialog v-if="oracleTableGrantsTarget" :target="oracleTableGrantsTarget" @close="oracleTableGrantsTarget = null" />
+  <SqlServerDatabasePropertiesDialog
+    v-if="sqlServerDatabasePropertiesTarget"
+    :open="true"
+    v-bind="sqlServerDatabasePropertiesTarget"
+    @update:open="
+      (open: boolean) => {
+        if (!open) sqlServerDatabasePropertiesTarget = null;
+      }
+    "
+  />
+  <SqlServerQueryStoreDialog
+    v-if="sqlServerQueryStoreTarget"
+    :open="true"
+    v-bind="sqlServerQueryStoreTarget"
+    @update:open="
+      (open: boolean) => {
+        if (!open) sqlServerQueryStoreTarget = null;
+      }
+    "
+  />
+  <SqlServerIndexMaintenanceDialog
+    v-if="sqlServerIndexMaintenanceTarget"
+    :open="true"
+    v-bind="sqlServerIndexMaintenanceTarget"
+    @update:open="
+      (open: boolean) => {
+        if (!open) sqlServerIndexMaintenanceTarget = null;
+      }
+    "
+  />
+  <SqlServerErrorLogDialog
+    v-if="sqlServerErrorLogConnectionId"
+    :open="true"
+    :connection-id="sqlServerErrorLogConnectionId"
+    @update:open="
+      (open: boolean) => {
+        if (!open) sqlServerErrorLogConnectionId = null;
+      }
+    "
+  />
+  <SqlServerPerformanceDialog
+    v-if="sqlServerPerformanceConnectionId"
+    :open="true"
+    :connection-id="sqlServerPerformanceConnectionId"
+    @update:open="
+      (open: boolean) => {
+        if (!open) sqlServerPerformanceConnectionId = null;
+      }
+    "
+  />
+  <SqlServerDatabaseUsersDialog
+    v-if="sqlServerDatabaseUsersTarget"
+    :key="JSON.stringify([sqlServerDatabaseUsersTarget.connectionId, sqlServerDatabaseUsersTarget.database])"
+    :open="true"
+    :connection-id="sqlServerDatabaseUsersTarget.connectionId"
+    :database="sqlServerDatabaseUsersTarget.database"
+    :initial-kind="sqlServerDatabaseUsersTarget.initialKind"
+    @update:open="
+      (open: boolean) => {
+        if (!open) sqlServerDatabaseUsersTarget = null;
+      }
+    "
+  />
   <Dialog
     :open="!!pluginDialog"
     @update:open="

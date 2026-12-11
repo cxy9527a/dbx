@@ -22,12 +22,14 @@ const OracleDatapumpDialog = defineAsyncComponent(() => import("@/components/doc
 const OracleDatapumpTaskIndicator = defineAsyncComponent(() => import("@/components/document/OracleDatapumpTaskIndicator.vue"));
 const SqlServerMaintenanceDialog = defineAsyncComponent(() => import("@/components/document/SqlServerMaintenanceDialog.vue"));
 const SqlServerSecurityDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerSecurityDialog.vue"));
+const SqlServerLinkedServerDialog = defineAsyncComponent(() => import("@/components/admin/SqlServerLinkedServerDialog.vue"));
 const FieldLineageDialog = defineAsyncComponent(() => import("@/components/lineage/FieldLineageDialog.vue"));
 const ConfigPassphraseDialog = defineAsyncComponent(() => import("@/components/config/ConfigPassphraseDialog.vue"));
 const ConfigConnectionSelectDialog = defineAsyncComponent(() => import("@/components/config/ConfigConnectionSelectDialog.vue"));
 const DatabaseSearchDialog = defineAsyncComponent(() => import("@/components/search/DatabaseSearchDialog.vue"));
 const SshHostKeyPromptDialog = defineAsyncComponent(() => import("@/components/ssh/SshHostKeyPromptDialog.vue"));
 const ConnectionPasswordPromptDialog = defineAsyncComponent(() => import("@/components/connection/ConnectionPasswordPromptDialog.vue"));
+const ExpiredPasswordDialog = defineAsyncComponent(() => import("@/components/connection/ExpiredPasswordDialog.vue"));
 const DatabaseExportDialog = defineAsyncComponent(() => import("@/components/export/DatabaseExportDialog.vue"));
 const DataGenerateDialog = defineAsyncComponent(() => import("@/components/generate/DataGenerateDialog.vue"));
 const PlDebugLaunchDialog = defineAsyncComponent(() => import("@/components/debug/PlDebugLaunchDialog.vue"));
@@ -334,6 +336,7 @@ watch(
   <OracleDatapumpTaskIndicator />
   <SqlServerMaintenanceDialog v-if="dialogs.sqlServerMaintenance.value" :source="dialogs.sqlServerMaintenance.value" @close="dialogs.sqlServerMaintenance.value = null" />
   <SqlServerSecurityDialog v-if="dialogs.sqlServerSecurity.value" :source="dialogs.sqlServerSecurity.value" @close="dialogs.sqlServerSecurity.value = null" />
+  <SqlServerLinkedServerDialog v-if="dialogs.sqlServerLinkedServer.value" :source="dialogs.sqlServerLinkedServer.value" @close="dialogs.sqlServerLinkedServer.value = null" />
   <DataGenerateDialog
     v-if="dialogs.showTableDataGenerateDialog.value"
     v-model:open="dialogs.showTableDataGenerateDialog.value"
@@ -427,4 +430,5 @@ watch(
   </Dialog>
   <SshHostKeyPromptDialog />
   <ConnectionPasswordPromptDialog />
+  <ExpiredPasswordDialog />
 </template>

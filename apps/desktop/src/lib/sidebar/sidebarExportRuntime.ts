@@ -38,14 +38,19 @@ export function sidebarStructureTargetSchemaContext(node: TreeNode): string {
   return `${node.connectionId}\0${node.database}\0${node.catalog ?? ""}\0${node.schema ?? ""}`;
 }
 
-export function sidebarStructureExportTargets(activeNode: TreeNode, treeNodes: readonly TreeNode[], selectedNodeIds: readonly string[]): SidebarStructureExportTarget[] {
-  if (!canStructureExport(activeNode)) return [];
+export function sidebarStructureExportTargets(activeNode: TreeNode, treeNodes: readonly TreeNode[], selectedNodeIds: readonly string[], isSqlServer?: (connectionId: string) => boolean): SidebarStructureExportTarget[] {
+  function eligible(node: TreeNode): node is SidebarStructureExportTarget {
+    if (!node.connectionId || !node.database) return false;
+    if (node.type === "procedure" || node.type === "function" || node.type === "trigger") return !!isSqlServer?.(node.connectionId);
+    return canStructureExport(node);
+  }
+  if (!eligible(activeNode)) return [];
 
   const selected = new Set(selectedNodeIds);
   const targets: SidebarStructureExportTarget[] = [];
   const visit = (nodes: readonly TreeNode[]) => {
     for (const node of nodes) {
-      if (selected.has(node.id) && canStructureExport(node)) targets.push(node);
+      if (selected.has(node.id) && eligible(node)) targets.push(node);
       if (node.children) visit(node.children);
       if (node.hiddenChildren) visit(node.hiddenChildren);
     }

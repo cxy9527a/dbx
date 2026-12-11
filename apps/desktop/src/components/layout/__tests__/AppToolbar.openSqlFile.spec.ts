@@ -129,6 +129,21 @@ describe("AppToolbar opens SQL files in the editor", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([1200, 400])("opens the plan dialog from More without a connection at width %i", async (width) => {
+    toolbarWidth = width;
+    const host = mount();
+    await flushLayout();
+    expect(document.querySelector('[role="dialog"] input[type="file"][id$="-baseline-file"]')).toBeNull();
+    buttonWithText(host, "More")!.click();
+    await nextTick();
+    const item = buttonWithText(document.body, "sqlPlanFile.openTool");
+    expect(item?.disabled).toBe(false);
+    item!.click();
+    await vi.dynamicImportSettled();
+    await nextTick();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"] input[type="file"][id$="-baseline-file"]')).not.toBeNull());
+  });
+
   it("opens a file without a connection or an available query tab", async () => {
     const openEditor = vi.fn();
     const executeFile = vi.fn();

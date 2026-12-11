@@ -7,8 +7,9 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import LightTooltip from "@/components/ui/LightTooltip.vue";
-import { loadOraclePackageProcedureParameters, loadRoutineParameters, type OraclePackageProcedureTarget } from "@/lib/table/routineParameters";
-import { acceptsRoutineInput, buildProcedureExecutionSqlFromValues, type RoutineParameterValue } from "@/lib/table/routineExecutionSql";
+import { loadOraclePackageProcedureParameters, loadRoutineParameters, loadSqlServerFunctionMetadata, type OraclePackageProcedureTarget } from "@/lib/table/routineParameters";
+import { acceptsRoutineInput, buildProcedureExecutionSqlFromValues, buildSqlServerFunctionExecutionSql, type RoutineParameterValue } from "@/lib/table/routineExecutionSql";
+import type { SqlServerFunctionKind } from "@/lib/table/sqlServerFunctionKind";
 import type { DatabaseType } from "@/types/database";
 
 const { t } = useI18n();
@@ -21,6 +22,7 @@ const props = defineProps<{
   databaseType?: DatabaseType;
   schema?: string;
   routineName: string;
+  routineKind?: "procedure" | "function";
   packageProcedure?: OraclePackageProcedureTarget;
 }>();
 
@@ -33,6 +35,8 @@ const loading = ref(false);
 const loadError = ref(false);
 const packageError = ref<"notCallable" | "overloaded">();
 const parameters = ref<RoutineParameterValue[]>([]);
+const functionKind = ref<SqlServerFunctionKind | null>(null);
+const isSqlServerFunction = computed(() => props.databaseType === "sqlserver" && props.routineKind === "function");
 const sqlDraft = ref("");
 const manualSqlDirty = ref(false);
 let loadToken = 0;
@@ -40,6 +44,10 @@ let loadToken = 0;
 const packageReady = computed(() => !props.packageProcedure || (!loading.value && !loadError.value && !packageError.value));
 const generatedSql = computed(() => {
   if (!packageReady.value) return "";
+  if (isSqlServerFunction.value) {
+    if (!functionKind.value) return "";
+    return buildSqlServerFunctionExecutionSql({ schema: props.schema, routineName: props.routineName, parameters: parameters.value, tableValued: functionKind.value === "table-valued" });
+  }
   return buildProcedureExecutionSqlFromValues({
     databaseType: props.databaseType,
     schema: props.schema,
@@ -49,7 +57,7 @@ const generatedSql = computed(() => {
   });
 });
 const qualifiedName = computed(() => [props.schema, props.packageProcedure?.packageName, props.routineName].filter(Boolean).join("."));
-const canSubmit = computed(() => packageReady.value && !!sqlDraft.value.trim());
+const canSubmit = computed(() => !loading.value && packageReady.value && !!sqlDraft.value.trim());
 
 const loadErrorMessage = computed(() => {
   if (packageError.value === "overloaded") return t("objects.packageProcedureOverloaded");
@@ -62,7 +70,7 @@ const outputParameterCount = computed(() => parameters.value.filter((parameter) 
 const isXugu = computed(() => props.databaseType === "xugu");
 
 watch(
-  () => [open.value, props.connectionId, props.database, props.databaseType, props.schema, props.routineName, props.packageProcedure] as const,
+  () => [open.value, props.connectionId, props.database, props.databaseType, props.schema, props.routineName, props.routineKind, props.packageProcedure] as const,
   ([isOpen]) => {
     if (!isOpen || !props.connectionId || !props.database || !props.routineName) {
       loadToken += 1;
@@ -87,6 +95,7 @@ async function refreshParameters() {
   loadError.value = false;
   packageError.value = undefined;
   parameters.value = [];
+  functionKind.value = null;
   manualSqlDirty.value = false;
   sqlDraft.value = generatedSql.value;
   try {
@@ -97,8 +106,11 @@ async function refreshParameters() {
       schema: props.schema,
       routineName: props.routineName,
     };
-    const result = props.packageProcedure ? await loadOraclePackageProcedureParameters(props.packageProcedure) : { parameters: await loadRoutineParameters(options) };
+    const result = props.packageProcedure ? await loadOraclePackageProcedureParameters(props.packageProcedure) : isSqlServerFunction.value ? await loadSqlServerFunctionMetadata(options) : { parameters: await loadRoutineParameters(options) };
     if (token !== loadToken) return;
+    if ("functionKind" in result && (result.functionKind === "scalar" || result.functionKind === "table-valued")) {
+      functionKind.value = result.functionKind;
+    }
     if ("unavailable" in result) {
       packageError.value = result.unavailable;
       return;
@@ -115,7 +127,7 @@ async function refreshParameters() {
   } finally {
     if (token === loadToken) {
       loading.value = false;
-      sqlDraft.value = generatedSql.value;
+      if (!manualSqlDirty.value) sqlDraft.value = generatedSql.value;
     }
   }
 }
@@ -162,14 +174,14 @@ function displayParameterDefault(parameter: RoutineParameterValue): string {
   <Dialog v-model:open="open">
     <DialogContent class="max-h-[86vh] border border-border !bg-background-solid text-foreground shadow-2xl !backdrop-blur-none sm:max-w-[780px]">
       <DialogHeader>
-        <DialogTitle>{{ t("contextMenu.confirmExecuteProcedureTitle") }}</DialogTitle>
+        <DialogTitle>{{ t(isSqlServerFunction ? "contextMenu.executeFunction" : "contextMenu.confirmExecuteProcedureTitle") }}</DialogTitle>
       </DialogHeader>
 
       <div class="grid max-h-[calc(86vh-8rem)] gap-4 overflow-y-auto pr-1">
         <div class="flex min-w-0 items-start justify-between gap-3">
           <div class="min-w-0 space-y-1">
             <p class="truncate text-sm text-muted-foreground">
-              {{ t("contextMenu.confirmExecuteProcedureMessage", { name: props.routineName }) }}
+              {{ t(isSqlServerFunction ? "contextMenu.confirmExecuteFunctionMessage" : "contextMenu.confirmExecuteProcedureMessage", { name: props.routineName }) }}
             </p>
             <p class="truncate font-mono text-xs text-muted-foreground">
               {{ qualifiedName }}
@@ -255,7 +267,7 @@ function displayParameterDefault(parameter: RoutineParameterValue): string {
           {{ t("contextMenu.openInSqlEditor") }}
         </Button>
         <Button :disabled="!canSubmit" @click="execute">
-          {{ t("contextMenu.executeProcedure") }}
+          {{ t(isSqlServerFunction ? "contextMenu.executeFunction" : "contextMenu.executeProcedure") }}
         </Button>
       </DialogFooter>
     </DialogContent>

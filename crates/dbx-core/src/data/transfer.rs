@@ -24,7 +24,12 @@ mod iris_tests;
 
 mod db2;
 mod ddl_plan;
+mod mysql_batch;
+mod mysql_binary;
+use mysql_remote_read::CompressedSession;
+mod mysql_load;
 mod mysql_local_copy;
+mod mysql_remote_read;
 pub(crate) mod mysql_xugu;
 pub(crate) mod oracle_table_contract;
 pub(crate) mod oracle_xugu;
@@ -394,6 +399,7 @@ pub struct TransferRequest {
     pub quote_target_column_names: bool,
     #[serde(default)]
     pub ownership_policy: TransferOwnershipPolicy,
+    /// 0 selects a batch size automatically. A positive value is an explicit row count.
     pub batch_size: usize,
     /// Optional per-table source filter for this transfer.
     ///
@@ -903,8 +909,8 @@ pub fn convert_cross_family_object_ddl(
             _ => {}
         },
         TransferObjectKind::Sequence => match source_family {
-            TransferObjectFamily::SqlServer => {
-                sql = strip_sqlserver_sequence_as_type(&sql);
+            TransferObjectFamily::SqlServer if target_family == &TransferObjectFamily::Oracle => {
+                return sqlserver_sequence_to_oracle(&sql, source_schema, target_schema);
             }
             TransferObjectFamily::Oracle if target_family == &TransferObjectFamily::SqlServer => {
                 sql = sql.replace("NOCYCLE", "NO CYCLE").replace("NOCACHE", "NO CACHE");
@@ -1144,12 +1150,40 @@ fn strip_sqlserver_view_with_clause(sql: &str) -> String {
     map_sql_code_spans(sql, false, |code| re.replace_all(code, " ").to_string())
 }
 
-/// Removes the ` AS <type>` clause from a SQL Server CREATE SEQUENCE so the
-/// DDL fits Dameng/Oracle sequence syntax.
-fn strip_sqlserver_sequence_as_type(sql: &str) -> String {
-    let re =
-        Regex::new(r"(?i)\s+AS\s+(?:BIGINT|INT|SMALLINT|TINYINT|DECIMAL\s*\([^)]*\)|NUMERIC\s*\([^)]*\))\s+").unwrap();
-    map_sql_code_spans(sql, false, |code| re.replace_all(code, " ").to_string())
+fn sqlserver_sequence_to_oracle(sql: &str, source_schema: &str, target_schema: &str) -> String {
+    // Consume the complete name and optional AS type before translating numeric sequence options.
+    let ident = r#"(?:\[(?:\]\]|[^\]])+\]|"(?:""|[^"])+"|[\w@$#]+)"#;
+    let qualified_name = format!(r"(?:(?P<schema>{ident})\s*\.\s*)?(?P<name>{ident})");
+    let precision = r"\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\)";
+    let data_type = format!(r"{ident}(?:\s*\.\s*{ident}|{precision})?");
+    let header = Regex::new(&format!(r"(?i)^CREATE\s+SEQUENCE\s+{qualified_name}(?:\s+AS\s+{data_type})?")).unwrap();
+    let Some(parts) = header.captures(sql) else { return sql.to_string() };
+    let unquote = |id: &str| {
+        if let Some(inner) = id.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inner.replace("]]", "]")
+        } else if let Some(inner) = id.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            inner.replace("\"\"", "\"")
+        } else {
+            id.to_string()
+        }
+    };
+    let owner = parts.name("schema").map(|m| unquote(m.as_str())).unwrap_or_default();
+    let schema =
+        if !target_schema.is_empty() && owner.eq_ignore_ascii_case(source_schema) { target_schema } else { &owner };
+    let name = qualified_transfer_table(&unquote(&parts["name"]), schema, &DatabaseType::Oracle, None);
+    let options = &sql[parts.get(0).unwrap().end()..];
+    // Oracle chooses its default cache when the clause is omitted. SQL Server treats CACHE 1 as uncached.
+    let flags = Regex::new(r"(?i)\bNO\s+(?P<flag>CYCLE|CACHE)\b|\bCACHE\s+1\b|\s+CACHE(?P<end>\s*;?\s*)$").unwrap();
+    let options = flags.replace_all(options, |m: &regex::Captures| {
+        if let Some(flag) = m.name("flag") {
+            format!("NO{}", flag.as_str().to_ascii_uppercase())
+        } else if let Some(end) = m.name("end") {
+            end.as_str().to_string()
+        } else {
+            "NOCACHE".to_string()
+        }
+    });
+    format!("CREATE SEQUENCE {name}{options}")
 }
 
 /// Rewrites backtick / double-quote / bracket identifier quoting to the
@@ -1605,7 +1639,7 @@ pub fn target_object_exists_sql(
             | TransferObjectKind::Sequence,
         ) => format!(
             "SELECT 1 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
-             WHERE s.name = {schema} AND o.name = {name} AND o.type IN ({})",
+             WHERE s.name = {prefix}{schema} AND o.name = {prefix}{name} AND o.type IN ({})",
             q(match kind {
                 TransferObjectKind::Table => "'U'",
                 TransferObjectKind::View => "'V'",
@@ -1613,7 +1647,8 @@ pub fn target_object_exists_sql(
                 TransferObjectKind::Function => "'FN','IF','TF','FS','FT'",
                 TransferObjectKind::Trigger => "'TR'",
                 _ => "'SO'",
-            })
+            }),
+            prefix = if matches!(kind, TransferObjectKind::Sequence) { "N" } else { "" },
         ),
         _ => return Err(format!("Object existence check not supported for {:?} {:?}", db_type, kind)),
     };
@@ -1961,14 +1996,16 @@ pub fn sqlserver_object_source_query(kind: &TransferObjectKind, schema: &str, na
             ))
         }
         TransferObjectKind::Sequence => Ok(format!(
-            "SELECT CAST(seq.start_value AS NVARCHAR(50)), \
-             CAST(seq.increment_value AS NVARCHAR(50)), \
-             CAST(seq.minimum_value AS NVARCHAR(50)), \
-             CAST(seq.maximum_value AS NVARCHAR(50)), \
-             CASE WHEN seq.is_cycling = 1 THEN 'CYCLE' ELSE 'NO CYCLE' END, \
-             CASE WHEN seq.is_cached = 1 THEN CAST(seq.cache_size AS NVARCHAR(50)) ELSE '0' END \
+            "SELECT CONVERT(nvarchar(50), seq.start_value) AS start_value, \
+             CONVERT(nvarchar(50), seq.increment) AS increment, \
+             CONVERT(nvarchar(50), seq.minimum_value) AS minimum_value, \
+             CONVERT(nvarchar(50), seq.maximum_value) AS maximum_value, \
+             seq.is_cycling, seq.is_cached, seq.cache_size, TYPE_NAME(seq.system_type_id) AS base_type, \
+             seq.precision, seq.scale, CASE WHEN t.is_user_defined = 1 THEN SCHEMA_NAME(t.schema_id) END AS alias_schema, \
+             CASE WHEN t.is_user_defined = 1 THEN t.name END AS alias_name \
              FROM sys.sequences seq JOIN sys.schemas s ON s.schema_id = seq.schema_id \
-             WHERE s.name = {} AND seq.name = {}",
+             JOIN sys.types t ON t.user_type_id = seq.user_type_id \
+             WHERE s.name = N{} AND seq.name = N{}",
             quote_string_literal(schema),
             quote_string_literal(name)
         )),
@@ -1994,29 +2031,83 @@ pub fn sqlserver_object_ddl_from_result(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .ok_or_else(|| format!("No DDL returned for SQL Server {kind:?} {name}")),
-        TransferObjectKind::Sequence => {
-            let cell = |i: usize| row.get(i).and_then(|v| v.as_str()).unwrap_or("");
-            let start = cell(0);
-            let increment = cell(1);
-            let minimum = cell(2);
-            let maximum = cell(3);
-            let cycle = cell(4);
-            let cache = cell(5);
-            Ok(format!(
-                "CREATE SEQUENCE [{}].[{}] START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {} {} {}",
-                schema,
-                name,
-                start,
-                increment,
-                minimum,
-                maximum,
-                cycle,
-                if cache == "0" { "NO CACHE".to_string() } else { format!("CACHE {cache}") }
-            ))
-        }
+        TransferObjectKind::Sequence if result.rows.len() == 1 => sqlserver_sequence_ddl(row, schema, name),
+        TransferObjectKind::Sequence => Err(format!("Multiple catalog rows for SQL Server sequence {schema}.{name}")),
         _ => Err(format!("SQL Server object DDL not supported for {:?}", kind)),
     }
 }
+
+fn sqlserver_sequence_ddl(row: &[serde_json::Value], schema: &str, name: &str) -> Result<String, String> {
+    use serde_json::Value;
+
+    let invalid = |field: &str| format!("Invalid SQL Server sequence metadata for {schema}.{name}: {field}");
+    let [start, increment, minimum, maximum, cycling, cached, size, base, precision, scale, alias_schema, alias_name] =
+        row
+    else {
+        return Err(invalid("expected twelve catalog columns"));
+    };
+    let base = base.as_str().ok_or_else(|| invalid("base type"))?;
+    let precision = precision.as_u64().and_then(|p| u32::try_from(p).ok()).ok_or_else(|| invalid("precision"))?;
+    if scale.as_u64() != Some(0) {
+        return Err(invalid("sequence scale must be zero"));
+    }
+    let (lower, upper) = match (base, precision) {
+        ("tinyint", 3) => (0, i128::from(u8::MAX)),
+        ("smallint", 5) => (i128::from(i16::MIN), i128::from(i16::MAX)),
+        ("int", 10) => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        ("bigint", 19) => (i128::from(i64::MIN), i128::from(i64::MAX)),
+        ("decimal" | "numeric", 1..=38) => {
+            let limit = 10_i128.pow(precision) - 1;
+            (-limit, limit)
+        }
+        _ => return Err(invalid("unsupported base type or precision")),
+    };
+    let sql_type = match (alias_schema, alias_name) {
+        (Value::Null, Value::Null) if matches!(base, "decimal" | "numeric") => format!("{base}({precision},0)"),
+        (Value::Null, Value::Null) => base.to_string(),
+        (Value::String(owner), Value::String(alias)) if !owner.is_empty() && !alias.is_empty() => {
+            qualified_transfer_table(alias, owner, &DatabaseType::SqlServer, None)
+        }
+        _ => return Err(invalid("alias type requires a schema and name")),
+    };
+
+    // Each decimal(38,0) fits in i128. The distance between the two bounds can require u128.
+    let integer =
+        |cell: &Value, field| cell.as_str().and_then(|s| s.parse::<i128>().ok()).ok_or_else(|| invalid(field));
+    let start = integer(start, "start_value")?;
+    let increment = integer(increment, "increment")?;
+    let minimum = integer(minimum, "minimum_value")?;
+    let maximum = integer(maximum, "maximum_value")?;
+    if minimum < lower || maximum > upper || minimum >= maximum || !(minimum..=maximum).contains(&start) {
+        return Err(invalid("start or bounds outside the sequence range"));
+    }
+    if increment == 0 || !(lower..=upper).contains(&increment) || increment.unsigned_abs() > maximum.abs_diff(minimum) {
+        return Err(invalid("increment outside the sequence range"));
+    }
+    let cycle = if cycling.as_bool().ok_or_else(|| invalid("is_cycling"))? { "CYCLE" } else { "NO CYCLE" };
+    let cache = match (cached.as_bool(), size) {
+        (Some(false), Value::Null) => "NO CACHE".to_string(),
+        (Some(true), Value::Null) => "CACHE".to_string(),
+        (Some(true), n) => {
+            let size = n
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| invalid("cache_size"))?;
+            format!("CACHE {size}")
+        }
+        _ => return Err(invalid("is_cached and cache_size")),
+    };
+    if schema.is_empty() || name.is_empty() {
+        return Err(invalid("sequence requires a schema and name"));
+    }
+    let target = qualified_transfer_table(name, schema, &DatabaseType::SqlServer, None);
+    Ok(format!(
+        "CREATE SEQUENCE {target} AS {sql_type} START WITH {start} INCREMENT BY {increment} \
+         MINVALUE {minimum} MAXVALUE {maximum} {cycle} {cache}"
+    ))
+}
+
 fn rewrite_double_quoted_schema_qualifier(ddl: &str, source_schema: &str, target_schema: &str) -> String {
     if source_schema == target_schema || source_schema.is_empty() {
         return ddl.to_string();
@@ -11218,7 +11309,7 @@ where
             }
             let query = sqlserver_object_source_query(&kind, &source_schema, &name)?;
             let result = execute_on_pool(state, source_pool_key, &query).await?;
-            let ddl = match sqlserver_object_ddl_from_result(&result, &source_schema, &name, &kind) {
+            let ddl = match sqlserver_object_ddl_from_result(&result, &target_schema, &name, &kind) {
                 Ok(ddl) => ddl,
                 Err(e) => {
                     outcome.failed.push(format!("{kind:?}:{name}"));
@@ -14367,7 +14458,16 @@ where
     let overrides_postgres_system_values = matches!(target_db_type, DatabaseType::Postgres | DatabaseType::H2)
         && selected_columns_include_postgres_generated_always_identity_columns(&col_names, &target_columns);
     // Transfer data in batches
-    let batch_size = if request.batch_size == 0 { 1000 } else { request.batch_size };
+    let batch_size = mysql_batch::rows_per_page(
+        state,
+        request,
+        *source_db_type,
+        *target_db_type,
+        [source_pool_key, target_pool_key],
+        table_filter.is_some(),
+        &writable_columns,
+    )
+    .await;
     let mut offset: u64 = 0;
     let mut total_transferred: u64 = 0;
 
@@ -14607,8 +14707,171 @@ where
         None
     };
 
+    // Compression reduces network traffic independently of the chosen row budget.
+    let mut compressed_reader = if request.batch_size == 0
+        && keyset_indexes.is_some()
+        && total_rows.is_some_and(|rows| rows > batch_size as u64)
+    {
+        mysql_remote_read::CompressedSession::connect(
+            state,
+            request,
+            source_pool_key,
+            mysql_remote_read::TransferSide::Source,
+        )
+        .await
+    } else {
+        None
+    };
+    let skip_foreign_key_checks = MYSQL_TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS
+        .try_with(|target_key| target_key.as_deref() == Some(target_pool_key))
+        .unwrap_or(false);
+    if let (Some(source), Some(expected_rows)) = (compressed_reader.as_mut(), total_rows) {
+        if expected_rows >= 40_000
+            && source.binary_utf8()
+            && request.source_connection_id != request.target_connection_id
+            && request.create_table
+            && matches!(request.mode, TransferMode::Append | TransferMode::Overwrite)
+            && !request.drop_target_before_create
+            && !target_table_preexisting
+            && !default_rows_only
+            && !skip_foreign_key_checks
+            && table_filter.is_none()
+            && mysql_load::supports_columns(&writable_columns)
+        {
+            let select = transfer_cursor_sql(&col_names, table, &request.source_schema, source_db_type, None);
+            let order = primary_key_columns
+                .iter()
+                .map(|column| quote_identifier(column, source_db_type))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let select = format!("{select} ORDER BY {order}");
+            let qualified = qualified_table(&target_table, &request.target_schema, target_db_type, None);
+            let started = std::time::Instant::now();
+            let loaded = mysql_load::try_copy(
+                source,
+                mysql_load::Plan {
+                    state,
+                    request,
+                    source_pool_key,
+                    target_pool_key,
+                    select: &select,
+                    table: &target_table,
+                    target: &qualified,
+                    names: &write_col_names,
+                    columns: &writable_columns,
+                    expected_rows,
+                },
+            )
+            .await;
+            if !matches!(loaded, Ok(None)) {
+                compressed_reader.take().expect("MySQL bulk source").close().await;
+                let moved_rows = loaded?.expect("MySQL bulk result");
+                log::debug!("[transfer] {table}: LOAD DATA moved {moved_rows} rows in {:?}", started.elapsed());
+                progress_callback(TransferProgress {
+                    oracle_package_approval: None,
+                    oracle_package_preflight: None,
+                    oracle_routine_operation: None,
+                    transfer_id: request.transfer_id.clone(),
+                    table: table.to_string(),
+                    table_index,
+                    total_tables,
+                    rows_transferred: moved_rows,
+                    total_rows,
+                    status: TransferStatus::Running,
+                    error: None,
+                    terminal: false,
+                });
+                return Ok(TransferTableResult { moved_rows, source_row_count: total_rows });
+            }
+        }
+    }
+    let mut compressed_writer = if request.batch_size == 0
+        && request.source_connection_id != request.target_connection_id
+        && matches!(effective_mode, TransferMode::Append | TransferMode::Overwrite)
+        && !target_table_preexisting
+        && table_filter.is_none()
+        && !skip_foreign_key_checks
+        && total_rows.is_some_and(|rows| rows >= batch_size as u64)
+    {
+        mysql_remote_read::CompressedSession::connect(
+            state,
+            request,
+            target_pool_key,
+            mysql_remote_read::TransferSide::Target,
+        )
+        .await
+    } else {
+        None
+    };
+    let measure_phases = log::log_enabled!(log::Level::Debug);
+    let mut elapsed_read = std::time::Duration::ZERO;
+    let mut elapsed_encode = std::time::Duration::ZERO;
+    let mut elapsed_write = std::time::Duration::ZERO;
+    let mut prefetched_page: Option<(Result<db::QueryResult, String>, bool)> = None;
     // Query once for the whole table: caps every write batch page below.
     let write_hard_limit = transfer_write_mysql_hard_limit(state, target_pool_key).await;
+    if let (Some(source), Some(target), Some(packet_limit)) =
+        (compressed_reader.as_mut(), compressed_writer.as_mut(), write_hard_limit)
+    {
+        if packet_limit > TRANSFER_WRITE_SQL_FALLBACK_BYTES
+            && source.binary_utf8()
+            && target.binary_utf8()
+            && request.create_table
+            && !request.drop_target_before_create
+            && !default_rows_only
+            && total_rows.is_some_and(|rows| rows >= 40_000)
+            && mysql_binary::supports_columns(&writable_columns)
+            && primary_key_columns
+                .iter()
+                .all(|key| writable_columns.iter().any(|column| column.name == *key && column.is_primary_key))
+        {
+            let select = transfer_cursor_sql(&col_names, table, &request.source_schema, source_db_type, None);
+            let order = primary_key_columns
+                .iter()
+                .map(|column| quote_identifier(column, source_db_type))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let select = format!("{select} ORDER BY {order}");
+            let qualified = qualified_table(&target_table, &request.target_schema, target_db_type, None);
+            let started = std::time::Instant::now();
+            let copied = mysql_binary::copy(
+                source,
+                target,
+                mysql_binary::Plan {
+                    state,
+                    transfer_id: &request.transfer_id,
+                    source_pool_key,
+                    target_pool_key,
+                    select: &select,
+                    target_table: &qualified,
+                    target_columns: &write_col_names,
+                    packet_limit,
+                },
+                |rows| {
+                    progress_callback(TransferProgress {
+                        oracle_package_approval: None,
+                        oracle_package_preflight: None,
+                        oracle_routine_operation: None,
+                        transfer_id: request.transfer_id.clone(),
+                        table: table.to_string(),
+                        table_index,
+                        total_tables,
+                        rows_transferred: rows,
+                        total_rows,
+                        status: TransferStatus::Running,
+                        error: None,
+                        terminal: false,
+                    });
+                },
+            )
+            .await;
+            compressed_reader.take().expect("binary transfer source").close().await;
+            compressed_writer.take().expect("binary transfer target").close().await;
+            let copied = copied?;
+            log::debug!("[transfer] {table}: binary transfer moved {copied} rows in {:?}", started.elapsed());
+            return Ok(TransferTableResult { moved_rows: copied, source_row_count: total_rows });
+        }
+    }
     let transfer_result: Result<(), String> = async {
         if copy_rows.is_some() {
             // The COPY fast path already streamed the whole table.
@@ -14619,7 +14882,10 @@ where
                 return Err("Cancelled".to_string());
             }
 
-            let (mut result, mysql_spatial_markers) = if let Some(sql) = agent_transfer_sql.as_deref() {
+            let read_started = measure_phases.then(std::time::Instant::now);
+            let (mut result, mysql_spatial_markers) = if let Some((page, spatial_markers)) = prefetched_page.take() {
+                (page?, spatial_markers)
+            } else if let Some(sql) = agent_transfer_sql.as_deref() {
                 (
                     fetch_agent_transfer_batch(state, source_pool_key, request, sql, batch_size, &mut agent_cursor)
                         .await?,
@@ -14694,10 +14960,24 @@ where
                 // Cap the result at `batch_size` (not the 10k default row limit), so a
                 // large batch is never truncated into looking like a short final page.
                 (
-                    execute_on_pool_with_max_rows(state, source_pool_key, &sql, Some(batch_size)).await?,
+                    mysql_remote_read::read_page_with_fallback(
+                        state,
+                        request,
+                        source_pool_key,
+                        &mut compressed_reader,
+                        &sql,
+                        batch_size,
+                    )
+                    .await?,
                     mysql_spatial_markers,
                 )
             };
+            if let Some(started) = read_started {
+                elapsed_read += started.elapsed();
+            }
+            if is_cancelled(&request.transfer_id).await {
+                return Err("Cancelled".to_string());
+            }
             let has_more = result.has_more;
             let row_count = result.rows.len();
             normalize_xugu_transfer_clobs(&mut result.rows, &writable_columns, &xugu_clob_indexes)?;
@@ -14753,66 +15033,129 @@ where
                     row.clear();
                 }
             }
-            let write_statements = if mysql_to_xugu || oracle_to_xugu {
-                mysql_xugu::write_batches(
-                    &write_col_names,
-                    &col_types,
-                    &result.rows,
-                    &target_table,
-                    &request.target_schema,
-                    request.target_catalog.as_deref(),
-                    SqlBatchLimits::for_database(
+            let write_rows = result.rows;
+            let elapsed_encode = &mut elapsed_encode;
+            let elapsed_write = &mut elapsed_write;
+            let (write_col_names, col_types, target_table, pk_columns, effective_mode) =
+                (&write_col_names, &col_types, &target_table, &pk_columns, &effective_mode);
+            let mut writer = compressed_writer.as_mut();
+            let write_page = async move {
+                let encode_started = measure_phases.then(std::time::Instant::now);
+                let write_statements = if mysql_to_xugu || oracle_to_xugu {
+                    mysql_xugu::write_batches(
+                        write_col_names,
+                        col_types,
+                        &write_rows,
+                        target_table,
+                        &request.target_schema,
+                        request.target_catalog.as_deref(),
+                        SqlBatchLimits::for_database(
+                            target_db_type,
+                            max_transfer_write_rows(target_db_type, effective_mode),
+                        )
+                        .with_hard_sql_bytes(write_hard_limit),
+                        request.quote_target_column_names,
+                    )?
+                } else {
+                    generate_transfer_write_sql_batches_with_column_quoting(
+                        effective_mode,
+                        write_col_names,
+                        col_types,
+                        &write_rows,
+                        target_table,
+                        &request.target_schema,
                         target_db_type,
-                        max_transfer_write_rows(target_db_type, &effective_mode),
-                    )
-                    .with_hard_sql_bytes(write_hard_limit),
-                    request.quote_target_column_names,
-                )?
-            } else {
-                generate_transfer_write_sql_batches_with_column_quoting(
-                    &effective_mode,
-                    &write_col_names,
-                    &col_types,
-                    &result.rows,
-                    &target_table,
-                    &request.target_schema,
-                    target_db_type,
-                    &pk_columns,
-                    request.target_catalog.as_deref(),
-                    overrides_postgres_system_values,
-                    mysql_spatial_markers,
-                    request.quote_target_column_names,
-                    write_hard_limit,
-                )?
-            };
-            for (statement_index, batch_sql) in write_statements.iter().enumerate() {
-                execute_transfer_write_statement(
-                    state,
-                    target_pool_key,
-                    batch_sql,
-                    target_db_type,
-                    &target_table,
-                    &request.target_schema,
-                    writes_identity_insert_columns,
-                )
-                .await
-                .map_err(|e| {
-                    let absolute_row = parse_mysql_row_error(&e).map(|row| offset + row);
-                    match absolute_row {
-                        Some(row) => format!(
-                            "Insert failed for table '{target_table}' at row {row} (chunk {} of {}): {e}",
-                            statement_index + 1,
-                            write_statements.len()
-                        ),
-                        None => format!(
-                            "Insert failed for table '{target_table}' at offset {offset}, chunk {} of {}: {e}",
-                            statement_index + 1,
-                            write_statements.len()
-                        ),
-                    }
-                })?;
-            }
+                        pk_columns,
+                        request.target_catalog.as_deref(),
+                        overrides_postgres_system_values,
+                        mysql_spatial_markers,
+                        request.quote_target_column_names,
+                        write_hard_limit,
+                    )?
+                };
+                if let Some(started) = encode_started {
+                    *elapsed_encode += started.elapsed();
+                }
+                drop(write_rows);
+                let write_started = measure_phases.then(std::time::Instant::now);
+                for (statement_index, batch_sql) in write_statements.iter().enumerate() {
+                    let result = match writer.as_deref_mut() {
+                        Some(writer) if !MYSQL_ZERO_DATE_LITERAL_RE.is_match(batch_sql) => {
+                            writer.write(state, target_pool_key, batch_sql).await
+                        }
+                        _ => {
+                            execute_transfer_write_statement(
+                                state,
+                                target_pool_key,
+                                batch_sql,
+                                target_db_type,
+                                target_table,
+                                &request.target_schema,
+                                writes_identity_insert_columns,
+                            )
+                            .await
+                        }
+                    };
+                    result.map_err(|e| {
+                        let absolute_row = parse_mysql_row_error(&e).map(|row| offset + row);
+                        match absolute_row {
+                            Some(row) => format!(
+                                "Insert failed for table '{target_table}' at row {row} (chunk {} of {}): {e}",
+                                statement_index + 1,
+                                write_statements.len()
+                            ),
+                            None => format!(
+                                "Insert failed for table '{target_table}' at offset {offset}, chunk {} of {}: {e}",
+                                statement_index + 1,
+                                write_statements.len()
+                            ),
+                        }
+                    })?;
+                }
 
+                if let Some(started) = write_started {
+                    *elapsed_write += started.elapsed();
+                }
+                Ok::<_, String>(())
+            };
+
+            // One read may run ahead while the current page is written in order.
+            // Keep it in this task so failure drops the pending read before cleanup
+            // and database task-local policies remain in scope.
+            if compressed_reader.is_some() && keyset_indexes.is_some() && row_count == batch_size {
+                let sql = keyset_pagination_sql(
+                    &col_names,
+                    table,
+                    &request.source_schema,
+                    source_db_type,
+                    &primary_key_columns,
+                    &keyset_cursor,
+                    batch_size,
+                );
+                let (sql, spatial_markers) =
+                    mysql_spatial_transfer_select_sql(sql, &col_names, col_types, source_db_type, target_db_type);
+                let read_page = async {
+                    let started = measure_phases.then(std::time::Instant::now);
+                    let page = mysql_remote_read::read_page_with_fallback(
+                        state,
+                        request,
+                        source_pool_key,
+                        &mut compressed_reader,
+                        &sql,
+                        batch_size,
+                    )
+                    .await;
+                    if let Some(started) = started {
+                        elapsed_read += started.elapsed();
+                    }
+                    // Consume the read error only after acknowledging the current write.
+                    Ok::<_, String>(page)
+                };
+                let (page, ()) = tokio::try_join!(biased; read_page, write_page)?;
+                prefetched_page = Some((page, spatial_markers));
+            } else {
+                write_page.await?;
+            }
             total_transferred += row_count as u64;
             log::info!("[transfer] {} batch +{} rows (total {})", table, row_count, total_transferred);
             offset += row_count as u64;
@@ -14845,6 +15188,20 @@ where
     }
     .await;
     close_agent_transfer_cursor(state, source_pool_key, &mut agent_cursor).await;
+    if let Some(reader) = compressed_reader {
+        reader.close().await;
+    }
+    if let Some(writer) = compressed_writer {
+        writer.close().await;
+    }
+    if measure_phases {
+        log::debug!(
+            "[transfer] {table}: read_ms={} build_ms={} write_ms={}",
+            elapsed_read.as_millis(),
+            elapsed_encode.as_millis(),
+            elapsed_write.as_millis()
+        );
+    }
     transfer_result?;
 
     if *target_db_type == DatabaseType::Xugu && total_transferred > 0 {
@@ -18176,9 +18533,15 @@ CREATE TABLE "Other"."prefix""Source"."NAME" ("ID" INT);"#;
             assert!(routine.contains("o.type IN ('P')"), "{routine}");
             let trigger = sqlserver_object_source_query(&TransferObjectKind::Trigger, "dbo", "t1").unwrap();
             assert!(trigger.contains("o.type IN ('TR')"), "{trigger}");
-            let seq = sqlserver_object_source_query(&TransferObjectKind::Sequence, "dbo", "s1").unwrap();
+            let seq = sqlserver_object_source_query(&TransferObjectKind::Sequence, "s]源", "s'1").unwrap();
             assert!(seq.contains("sys.sequences"), "{seq}");
-            assert!(!seq.contains("sys.sql_modules"), "{seq}");
+            assert!(seq.contains("seq.increment) AS increment"), "{seq}");
+            assert!(seq.contains("t.user_type_id = seq.user_type_id"), "{seq}");
+            assert!(seq.contains("s.name = N's]源' AND seq.name = N's''1'"), "{seq}");
+            let exists =
+                target_object_exists_sql(&DatabaseType::SqlServer, "目]标", "s'1", &TransferObjectKind::Sequence)
+                    .unwrap();
+            assert!(exists.contains("s.name = N'目]标' AND o.name = N's''1'"), "{exists}");
         }
 
         #[test]
@@ -18187,23 +18550,132 @@ CREATE TABLE "Other"."prefix""Source"."NAME" ("ID" INT);"#;
             let ddl = sqlserver_object_ddl_from_result(&view_result, "dbo", "v1", &TransferObjectKind::View).unwrap();
             assert_eq!(ddl, "CREATE VIEW [dbo].[v1] AS SELECT 1 AS x");
 
-            // start, increment, min, max, cycle, cache
-            let seq_result = test_query_result(vec![vec![
-                json!("1"),
+            assert_eq!(
+                sequence_ddl(sequence_row()).unwrap(),
+                "CREATE SEQUENCE [to]]schema].[s]]1] AS int START WITH 5 INCREMENT BY 2 MINVALUE 5 MAXVALUE 1000 NO CYCLE CACHE 50"
+            );
+        }
+
+        fn sequence_row() -> Vec<serde_json::Value> {
+            // The four sql_variant values are projected as text. The driver returns native bits and integers.
+            vec![
+                json!("5"),
                 json!("2"),
                 json!("5"),
                 json!("1000"),
-                json!("NO CYCLE"),
-                json!("50"),
-            ]]);
-            let seq_ddl =
-                sqlserver_object_ddl_from_result(&seq_result, "dbo", "s1", &TransferObjectKind::Sequence).unwrap();
-            assert!(
-                seq_ddl.starts_with("CREATE SEQUENCE [dbo].[s1] START WITH 1 INCREMENT BY 2 MINVALUE 5 MAXVALUE 1000"),
-                "{seq_ddl}"
+                json!(false),
+                json!(true),
+                json!(50),
+                json!("int"),
+                json!(10),
+                json!(0),
+                json!(null),
+                json!(null),
+            ]
+        }
+
+        fn sequence_ddl(row: Vec<serde_json::Value>) -> Result<String, String> {
+            let result = test_query_result(vec![row]);
+            sqlserver_object_ddl_from_result(&result, "to]schema", "s]1", &TransferObjectKind::Sequence)
+        }
+
+        #[test]
+        fn preserves_sqlserver_sequence_precision_alias_owner_and_cache_policy() {
+            let limit = "99999999999999999999999999999999999999";
+            let mut row = sequence_row();
+            row[..5].clone_from_slice(&[
+                json!(limit),
+                json!("-2"),
+                json!(format!("-{limit}")),
+                json!(limit),
+                json!(true),
+            ]);
+            row[6..9].clone_from_slice(&[json!(null), json!("numeric"), json!(38)]);
+            let options = format!("START WITH {limit} INCREMENT BY -2 MINVALUE -{limit} MAXVALUE {limit} CYCLE");
+            assert_eq!(
+                sequence_ddl(row.clone()).unwrap(),
+                format!("CREATE SEQUENCE [to]]schema].[s]]1] AS numeric(38,0) {options} CACHE")
             );
-            assert!(seq_ddl.contains("NO CYCLE"), "{seq_ddl}");
-            assert!(seq_ddl.contains("CACHE 50"), "{seq_ddl}");
+            row[7] = json!("decimal");
+            assert!(sequence_ddl(row.clone()).unwrap().contains(" AS decimal(38,0) "));
+
+            row[5] = json!(false);
+            row[10] = json!("source]owner");
+            row[11] = json!("alias] AS int");
+            let ddl = sequence_ddl(row).unwrap();
+            assert_eq!(
+                ddl,
+                format!("CREATE SEQUENCE [to]]schema].[s]]1] AS [source]]owner].[alias]] AS int] {options} NO CACHE")
+            );
+            let converted = convert_cross_family_object_ddl(
+                &TransferObjectFamily::SqlServer,
+                &TransferObjectFamily::Oracle,
+                &TransferObjectKind::Sequence,
+                "to]schema",
+                "TGT",
+                &ddl,
+            );
+            assert_eq!(converted, format!("CREATE SEQUENCE \"TGT\".\"s]1\" {options} NOCACHE"));
+        }
+
+        #[test]
+        fn translates_sqlserver_sequence_options_without_rewriting_quoted_names() {
+            let quoted = r#"CREATE SEQUENCE "S"."seq"" AS int" AS INT START WITH 1 NO CYCLE NO CACHE"#;
+            assert_eq!(
+                sqlserver_sequence_to_oracle(quoted, "S", "T"),
+                r#"CREATE SEQUENCE "T"."seq"" AS int" START WITH 1 NOCYCLE NOCACHE"#
+            );
+            let source = "owner]'";
+            let seq_name = "seq] AS int NO CYCLE \"名\"";
+            for (size, target_cache) in [(json!(null), ""), (json!(1), " NOCACHE"), (json!(13), " CACHE 13")] {
+                let mut row = sequence_row();
+                row[6..9].clone_from_slice(&[size, json!("decimal"), json!(12)]);
+                let result = test_query_result(vec![row]);
+                let ddl =
+                    sqlserver_object_ddl_from_result(&result, source, seq_name, &TransferObjectKind::Sequence).unwrap();
+                let converted = convert_cross_family_object_ddl(
+                    &TransferObjectFamily::SqlServer,
+                    &TransferObjectFamily::Oracle,
+                    &TransferObjectKind::Sequence,
+                    source,
+                    "目]标",
+                    &ddl,
+                );
+                assert_eq!(converted, format!(
+                    "CREATE SEQUENCE \"目]标\".\"seq] AS int NO CYCLE \"\"名\"\"\" START WITH 5 INCREMENT BY 2 MINVALUE 5 MAXVALUE 1000 NOCYCLE{target_cache}"
+                ));
+            }
+        }
+
+        #[test]
+        fn rejects_incomplete_or_inconsistent_sqlserver_sequence_catalog_rows() {
+            let mut short = sequence_row();
+            short.pop();
+            assert!(sequence_ddl(short).is_err());
+            let duplicate = test_query_result(vec![sequence_row(), sequence_row()]);
+            assert!(sqlserver_object_ddl_from_result(&duplicate, "dbo", "s", &TransferObjectKind::Sequence).is_err());
+            for (field, value) in [
+                (0, json!("1")),
+                (0, json!(null)),
+                (0, json!(5)),
+                (1, json!("0")),
+                (1, json!("996")),
+                (2, json!("1.5")),
+                (3, json!("2147483648")),
+                (4, json!("NO CYCLE")),
+                (5, json!(false)),
+                (6, json!(0)),
+                (6, json!("")),
+                (7, json!("float")),
+                (8, json!(39)),
+                (9, json!(1)),
+                (10, json!("missing type name")),
+                (11, json!("missing type owner")),
+            ] {
+                let mut row = sequence_row();
+                row[field] = value;
+                assert!(sequence_ddl(row.clone()).is_err(), "{row:?}");
+            }
         }
     }
     mod transfer_mysql_source_tests {

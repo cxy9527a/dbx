@@ -24,6 +24,8 @@ import {
   restoreFileListSql,
   restoreSequenceSql,
   restoreTargetSql,
+  guardRestoreTargetSql,
+  restoreTargetChangedMarker,
   backupWithVerificationSql,
   type BackupOptions,
   type RestoreBackupSet,
@@ -51,6 +53,31 @@ const disk = (path: string): BackupOptions["devices"][number] => ({ kind: "disk"
 const backup = (path = "/backups/app.bak", options: Partial<BackupOptions> = {}): BackupOptions => ({ kind: "full", media: "append", devices: [disk(path)], ...options });
 
 describe("SQL Server maintenance SQL", () => {
+  it("runs REPLACE only for the approved database ID, returning on a missing or different target", () => {
+    const target = "订单]O'Brien";
+    const restore = "RESTORE DATABASE [订单]]O'Brien] FROM DISK = N'/a.bak', DISK = N'/b.bak' WITH FILE = 1, REPLACE, NORECOVERY;";
+    expect(guardRestoreTargetSql(target, 17, restore)).toBe(`IF ISNULL(DB_ID(N'订单]O''Brien'), 0) <> 17
+BEGIN
+  RAISERROR(N'${restoreTargetChangedMarker}', 16, 1);
+  RETURN;
+END;
+${restore}`);
+  });
+
+  it("runs a new full restore only while its target name is still absent", () => {
+    const restore = "RESTORE DATABASE [新库] FROM DISK = N'/full.bak' WITH NORECOVERY;";
+    expect(guardRestoreTargetSql("新库", null, restore)).toBe(`IF DB_ID(N'新库') IS NOT NULL
+BEGIN
+  RAISERROR(N'${restoreTargetChangedMarker}', 16, 1);
+  RETURN;
+END;
+${restore}`);
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity, 2147483648, "17" as unknown as number])("rejects invalid database ID %s", (id) => {
+    expect(() => guardRestoreTargetSql("app", id, "ALTER DATABASE [app] SET MULTI_USER;")).toThrow("Invalid SQL Server database ID");
+  });
+
   it("escapes identifiers and Unicode paths and distinguishes append, check and overwrite", () => {
     expect(backupDatabaseSql("订单]库", backup("D:\\O'Brien\\订单.bak", { media: "overwrite" }))).toBe("BACKUP DATABASE [订单]]库] TO DISK = N'D:\\O''Brien\\订单.bak' WITH INIT, SKIP, STATS = 10;");
     expect(backupDatabaseSql("app", backup())).toContain("WITH NOINIT");

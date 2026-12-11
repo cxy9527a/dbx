@@ -135,7 +135,7 @@ function leadingUnquotedSqlKeywords(sql: string, limit: number): string[] {
   return keywords;
 }
 
-function sqlServerBatchRanges(sql: string): SqlTextRange[] {
+export function sqlServerBatchRanges(sql: string): SqlTextRange[] {
   const separators = sqlServerGoSeparatorRanges(sql);
   const ranges: SqlTextRange[] = [];
   let from = 0;
@@ -149,7 +149,7 @@ function sqlServerBatchRanges(sql: string): SqlTextRange[] {
 
 type SqlServerBatchQuote = "none" | "single" | "double" | "bracket";
 
-interface SqlServerBatchScanState {
+export interface SqlServerBatchScanState {
   blockCommentDepth: number;
   quote: SqlServerBatchQuote;
 }
@@ -212,7 +212,7 @@ function isSqlServerGoSeparatorLine(line: string): boolean {
   return true;
 }
 
-function updateSqlServerBatchScanState(line: string, state: SqlServerBatchScanState) {
+export function updateSqlServerBatchScanState(line: string, state: SqlServerBatchScanState) {
   let index = 0;
   while (index < line.length) {
     if (state.blockCommentDepth > 0) {

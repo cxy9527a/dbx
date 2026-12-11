@@ -21,6 +21,8 @@ export type ExplainView = DefaultExplainView;
 
 const props = defineProps<{
   plan?: ParsedExplainPlan;
+  sqlPlanBytes?: Uint8Array;
+  sqlPlanFileName?: string;
   error?: string;
   loading?: boolean;
   sourceSql?: string;
@@ -41,8 +43,25 @@ const exportFormats: { format: ExplainPlanExportFormat; label: string }[] = [
   { format: "xlsx", label: "grid.exportXlsx" },
 ];
 
+const sqlPlanRaw = computed(() => (props.plan?.databaseType === "sqlserver" && typeof props.plan.raw === "string" ? props.plan.raw : undefined));
+
+async function saveSqlPlan() {
+  const raw = sqlPlanRaw.value;
+  if (raw === undefined || exporting.value || props.loading || props.error) return;
+  exporting.value = true;
+  try {
+    const { sqlPlanBytes, sqlPlanFileName } = props;
+    const { saveSqlPlanFile } = await import("@/lib/diagram/sqlPlanFile");
+    if (await saveSqlPlanFile(raw, sqlPlanBytes, sqlPlanFileName)) toast(t("grid.exported"));
+  } catch {
+    toast(t("sqlPlanFile.saveFailed"), 5000);
+  } finally {
+    exporting.value = false;
+  }
+}
+
 async function exportPlan(format: ExplainPlanExportFormat) {
-  if (exporting.value || props.loading || props.error || !props.plan?.nodes.length) return;
+  if (props.sqlPlanBytes || exporting.value || props.loading || props.error || !props.plan?.nodes.length) return;
   exporting.value = true;
   try {
     const saved = await saveExplainPlanExport(
@@ -194,7 +213,11 @@ function tableCellText(value: unknown): string {
       >
       <span v-if="measuredRowsLabel" class="shrink-0 whitespace-nowrap ml-1 inline-flex items-center gap-1 rounded bg-green-100 px-1.5 py-0.5 font-semibold text-green-700 dark:bg-green-900/30 dark:text-green-300" style="font-size: 10px">{{ measuredRowsLabel }}</span>
       <span class="flex-1 min-w-2" />
-      <DropdownMenu v-if="plan">
+      <Button v-if="sqlPlanRaw !== undefined" size="sm" variant="ghost" class="h-6 shrink-0 gap-1 px-2 text-xs" :disabled="loading || !!error || exporting" @click="saveSqlPlan">
+        <Download class="h-3.5 w-3.5" />
+        {{ t("sqlPlanFile.saveAs") }}
+      </Button>
+      <DropdownMenu v-if="plan && !sqlPlanBytes">
         <DropdownMenuTrigger as-child>
           <Button size="sm" variant="ghost" class="h-6 shrink-0 gap-1 px-2 text-xs" :disabled="loading || !!error || exporting || !plan.nodes.length">
             <Download class="h-3.5 w-3.5" />

@@ -87,6 +87,17 @@ describe("sidebar menu layout", () => {
     expect(buildSidebarMenuLayout(input, "connection", "full", [], t, { hiddenPrimaryIds: [dashboard.sidebarActionId!], order: [processes.sidebarActionId!] })).toEqual(input);
   });
 
+  it.each([
+    ["connection", ["contextMenu.sqlServerErrorLog", "contextMenu.sqlServerPerformance"]],
+    ["database", ["contextMenu.sqlServerDatabaseProperties", "contextMenu.sqlServerQueryStore"]],
+    ["table", ["contextMenu.sqlServerIndexMaintenance"]],
+  ] as const)("shows the SQL Server admin actions directly in the %s menu and honors customization", (scope, ids) => {
+    const actions = ids.map((id) => item(id));
+    expect(buildSidebarMenuLayout(actions, scope, "grouped", [], t)).toEqual(actions);
+    expect(buildSidebarMenuLayout(actions, scope, "grouped", [], t, { hiddenPrimaryIds: ids })).toEqual([]);
+    expect(buildSidebarMenuLayout(actions, scope, "full", [], t, { hiddenPrimaryIds: ids })).toEqual(actions);
+  });
+
   it("hides an unchecked grouped action instead of leaving it in its group", () => {
     // contextMenu.userAdmin is not a recommended primary action: it only ever
     // renders inside the connection tools group, so unchecking it used to look

@@ -49,6 +49,7 @@ pub enum SqlServerSecurityOutcome {
 
 pub struct SqlServerClient {
     inner: SqlServerTdsClient,
+    pub(crate) socket: std::net::TcpStream,
     query_transport: SqlServerQueryTransport,
     verified_encrypted_transport: bool,
     server_major_version: Option<u32>,
@@ -59,9 +60,10 @@ pub struct SqlServerClient {
 }
 
 impl SqlServerClient {
-    fn new(inner: SqlServerTdsClient, verified_encrypted_transport: bool) -> Self {
+    fn new(inner: SqlServerTdsClient, socket: std::net::TcpStream, verified_encrypted_transport: bool) -> Self {
         Self {
             inner,
+            socket,
             query_transport: SqlServerQueryTransport::Unknown,
             verified_encrypted_transport,
             server_major_version: None,
@@ -445,6 +447,7 @@ fn sqlserver_init_script_batches(script: &str) -> Vec<String> {
 /// server defaults (for example `ARITHABORT OFF`), which is exactly the mismatch the init
 /// script exists to remove, so the connection fails with the failing batch number.
 async fn run_init_script(client: &mut SqlServerClient, script: &str) -> Result<(), String> {
+    dbx_sql_core::sql::validate_sqlserver_go_counts(script)?;
     for (index, batch) in sqlserver_init_script_batches(script).iter().enumerate() {
         if batch.trim().is_empty() {
             continue;
@@ -495,8 +498,10 @@ async fn connect_with_port_explicit_raw(
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
     let auth_mode = sqlserver_authentication_mode(url_params)?;
+
     let tls_policy = session.tls_policy(auth_mode, url_params)?;
-    let authentication = auth_mode.auth_method(user, pass)?;
+    let authentication = auth_mode.auth_method(user, pass, timeout).await?;
+
     let host = sqlserver_host_with_url_instance(host, port, port_explicit, url_params)?;
     let host = host.as_ref();
     match tls_policy {
@@ -748,14 +753,24 @@ async fn try_connect_legacy_sqlserver_encryption(
 enum SqlServerAuthenticationMode {
     SqlServer,
     Windows,
+    /// Microsoft Entra ID, chosen by the JDBC-style `authentication` parameter.
+    Entra(crate::entra::EntraAuth),
 }
 
 const SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR: &str =
     "SQL Server Windows authentication requires DBX to run on Windows and uses the current Windows account.";
 
 impl SqlServerAuthenticationMode {
-    fn auth_method(self, user: &str, pass: &str) -> Result<AuthMethod, String> {
+    /// Resolved after the TLS policy, so an invalid configuration never opens a browser sign-in.
+    async fn auth_method(self, user: &str, pass: &str, timeout: Duration) -> Result<AuthMethod, String> {
         match self {
+            Self::Entra(crate::entra::EntraAuth::Default) => {
+                Ok(AuthMethod::aad_token(crate::entra::entra_default_token(timeout).await?))
+            }
+            Self::Entra(crate::entra::EntraAuth::Interactive) => {
+                // `user` is only the login hint for the browser sign-in.
+                Ok(AuthMethod::aad_token(crate::entra_interactive::entra_interactive_token(user, timeout).await?))
+            }
             Self::SqlServer => Ok(AuthMethod::sql_server(user, pass)),
             Self::Windows => {
                 #[cfg(windows)]
@@ -825,13 +840,29 @@ fn sqlserver_authentication_mode(url_params: Option<&str>) -> Result<SqlServerAu
         }
         mode = Some(next);
     }
-    Ok(mode.unwrap_or(SqlServerAuthenticationMode::SqlServer))
+    match (mode, crate::entra::entra_auth(url_params)?) {
+        (Some(_), Some(_)) => Err(
+            "Conflicting SQL Server authentication: sqlserverAuth cannot be combined with authentication=ActiveDirectoryInteractive or ActiveDirectoryDefault."
+                .to_string(),
+        ),
+        (None, Some(entra)) => Ok(SqlServerAuthenticationMode::Entra(entra)),
+        (mode, None) => Ok(mode.unwrap_or(SqlServerAuthenticationMode::SqlServer)),
+    }
 }
 
 /// Validate DBX's authentication option before selecting a native or legacy driver.
 /// JDBC's existing `integratedSecurity` option is intentionally left to that driver.
 pub fn validate_sqlserver_authentication(url_params: Option<&str>, driver_profile: Option<&str>) -> Result<(), String> {
     let mode = sqlserver_authentication_mode(url_params)?;
+    if matches!(mode, SqlServerAuthenticationMode::Entra(_)) {
+        if driver_profile.is_some_and(|profile| profile.trim().eq_ignore_ascii_case(SQLSERVER_LEGACY_DRIVER_PROFILE)) {
+            return Err(
+                "Microsoft Entra authentication requires the native SQL Server driver; disable legacy compatibility mode."
+                    .to_string(),
+            );
+        }
+        sqlserver_tls_policy(mode, url_params)?;
+    }
     if mode == SqlServerAuthenticationMode::Windows {
         if driver_profile.is_some_and(|profile| profile.trim().eq_ignore_ascii_case(SQLSERVER_LEGACY_DRIVER_PROFILE)) {
             return Err(
@@ -974,12 +1005,17 @@ fn sqlserver_tls_policy(
             Some(verification) => Ok(SqlServerTlsPolicy::RequiredVerified(verification)),
             None => Ok(SqlServerTlsPolicy::LegacyCompatible),
         },
-        SqlServerAuthenticationMode::Windows => {
+        // Windows and Entra sign-ins send credentials or a bearer token, so they verify the server by default.
+        SqlServerAuthenticationMode::Windows | SqlServerAuthenticationMode::Entra(_) => {
             if sqlserver_native_encryption_disabled(url_params) {
-                return Err(
-                    "SQL Server Windows authentication requires TLS encryption and cannot be combined with encrypt=false or sqlserverEncryption=disabled."
-                        .to_string(),
-                );
+                let method = if auth_mode == SqlServerAuthenticationMode::Windows {
+                    "SQL Server Windows authentication"
+                } else {
+                    "Microsoft Entra authentication"
+                };
+                return Err(format!(
+                    "{method} requires TLS encryption and cannot be combined with encrypt=false or sqlserverEncryption=disabled."
+                ));
             }
             let trust = sqlserver_url_param(url_params, "trustServerCertificate")?;
             match trust.as_deref().map(|value| value.trim().to_ascii_lowercase()).as_deref() {
@@ -1074,6 +1110,9 @@ async fn try_connect(
                 })?
         };
         let _ = tcp.set_nodelay(true);
+        // A cancelled statistics request must be able to shut down this exact socket before releasing its lock.
+        let socket = tcp.into_std().map_err(|e| e.to_string())?;
+        let tcp = TcpStream::from_std(socket.try_clone().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
 
         let remaining_handshake = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining_handshake.is_zero() {
@@ -1110,6 +1149,7 @@ async fn try_connect(
 
         return Ok(SqlServerClient::new(
             client,
+            socket,
             encryption == tiberius::EncryptionLevel::Required && verification.is_some(),
         ));
     }
@@ -1323,7 +1363,7 @@ fn sqlserver_done_trace_event(line: u32, message: &str) -> Option<SqlServerTdsEv
     Some(SqlServerTdsEvent::Done(rows))
 }
 
-async fn capture_sqlserver_messages<F, T>(future: F) -> (T, Vec<String>)
+pub(crate) async fn capture_sqlserver_messages<F, T>(future: F) -> (T, Vec<String>)
 where
     F: Future<Output = T>,
 {
@@ -2551,21 +2591,25 @@ async fn collect_ordered_result_sets_limited(
     result_offset: usize,
     event_layer: SqlServerTdsEventLayer,
     sql: &str,
-) -> Result<Vec<SqlServerBatchResult>, String> {
+    results: &mut Vec<SqlServerBatchResult>,
+) -> tiberius::Result<()> {
     let row_limit = query_result_row_limit(max_rows);
-    let mut results = Vec::new();
     let mut current: Option<SqlServerResultSet> = None;
     let mut saw_result_set = false;
 
     loop {
-        let item = stream.try_next().await.map_err(|e| e.to_string())?;
-        push_sqlserver_ordered_events(&mut results, &mut current, event_layer.take_events(), start);
-        let Some(item) = item else {
-            break;
+        let item = stream.try_next().await;
+        push_sqlserver_ordered_events(results, &mut current, event_layer.take_events(), start);
+        let item = match item {
+            Ok(Some(item)) => item,
+            end => {
+                push_sqlserver_ordered_result_set(results, current, start);
+                return end.map(|_| ());
+            }
         };
         match item {
             QueryItem::Metadata(metadata) => {
-                push_sqlserver_ordered_result_set(&mut results, current.take(), start);
+                push_sqlserver_ordered_result_set(results, current.take(), start);
                 let remaining_offset = if saw_result_set { 0 } else { result_offset };
                 let first_result_set = !saw_result_set;
                 saw_result_set = true;
@@ -2608,9 +2652,6 @@ async fn collect_ordered_result_sets_limited(
             }
         }
     }
-
-    push_sqlserver_ordered_result_set(&mut results, current, start);
-    Ok(results)
 }
 
 pub async fn stream_first_result_set(
@@ -2843,16 +2884,32 @@ pub async fn test_connection(client: &mut SqlServerClient) -> Result<(), String>
 }
 
 pub async fn list_linked_servers(client: &mut SqlServerClient) -> Result<Vec<LinkedServerInfo>, String> {
-    let stream = client
-        .query(
-            "SELECT name, product, provider, data_source \
-             FROM sys.servers \
-             WHERE is_linked = 1 \
-             ORDER BY name",
-            &[],
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    // sys.servers arrived in SQL Server 2005; older instances only expose sysservers.
+    match query_linked_servers(client, LINKED_SERVERS_SQL).await {
+        Err(error) if is_missing_catalog_object(&error) => query_linked_servers(client, LINKED_SERVERS_LEGACY_SQL).await,
+        other => other,
+    }
+}
+
+const LINKED_SERVERS_SQL: &str = "SELECT name, product, provider, data_source \
+     FROM sys.servers \
+     WHERE is_linked = 1 \
+     ORDER BY name";
+
+const LINKED_SERVERS_LEGACY_SQL: &str = "SELECT srvname AS name, srvproduct AS product, providername AS provider, datasource AS data_source \
+     FROM master.dbo.sysservers \
+     WHERE srvid <> 0 AND isremote = 0 \
+     ORDER BY srvname";
+
+fn is_missing_catalog_object(error: &str) -> bool {
+    match sqlserver_error_number(error) {
+        Some(number) => number == 208,
+        None => error.to_ascii_lowercase().contains("invalid object name"),
+    }
+}
+
+async fn query_linked_servers(client: &mut SqlServerClient, sql: &str) -> Result<Vec<LinkedServerInfo>, String> {
+    let stream = client.query(sql, &[]).await.map_err(|e| e.to_string())?;
     let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
     Ok(rows
         .iter()
@@ -3564,7 +3621,7 @@ fn sqlserver_hidden_schema_names() -> &'static [&'static str] {
 }
 
 pub async fn list_objects(client: &mut SqlServerClient, schema: &str) -> Result<Vec<crate::types::ObjectInfo>, String> {
-    let sql = sqlserver_list_objects_sql(schema);
+    let sql = sqlserver_list_objects_sql(schema, false);
     let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
     let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
     Ok(rows
@@ -3572,7 +3629,7 @@ pub async fn list_objects(client: &mut SqlServerClient, schema: &str) -> Result<
         .map(|row| crate::types::ObjectInfo {
             name: row.get::<&str, _>(0).unwrap_or("").to_string(),
             object_type: row.get::<&str, _>(1).unwrap_or("TABLE").to_string(),
-            schema: Some(schema.to_string()),
+            schema: row.get::<&str, _>(5).map(str::to_owned),
             valid: None,
             signature: None,
             custom_type_kind: None,
@@ -3588,47 +3645,30 @@ pub async fn list_objects(client: &mut SqlServerClient, schema: &str) -> Result<
         .collect())
 }
 
-fn sqlserver_list_objects_sql(schema: &str) -> String {
-    let s = schema.replace('\'', "''");
-    let object_visibility = sqlserver_visible_object_predicate();
+pub fn sqlserver_list_objects_sql(schema: &str, supplemental_only: bool) -> String {
+    let schema_filter = sqlserver_schema_name_predicate(schema, "s.name");
+    let visibility = sqlserver_visible_object_predicate();
+    let codes = if supplemental_only { "'SN','SO'" } else { "'U','V','P','FN','IF','TF','FS','FT','SN','SO'" };
     format!(
-        "SELECT o.name, \
-         CASE o.type \
-           WHEN 'U' THEN 'TABLE' \
-           WHEN 'V' THEN 'VIEW' \
-           WHEN 'P' THEN 'PROCEDURE' \
-           WHEN 'FN' THEN 'FUNCTION' \
-           WHEN 'IF' THEN 'FUNCTION' \
-           WHEN 'TF' THEN 'FUNCTION' \
-           WHEN 'FS' THEN 'FUNCTION' \
-           WHEN 'FT' THEN 'FUNCTION' \
-           ELSE o.type_desc \
-         END AS object_type, \
-         o.create_date, \
-         o.modify_date, \
-         ep.value AS object_comment \
-         FROM sys.objects o \
-         JOIN sys.schemas s ON s.schema_id = o.schema_id \
-         OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.class = 1 AND ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = N'MS_Description') ep \
-         WHERE s.name = '{s}' \
-           AND o.type IN ('U','V','P','FN','IF','TF','FS','FT') \
-           AND {object_visibility} \
-         ORDER BY CASE o.type \
-           WHEN 'U' THEN 0 \
-           WHEN 'V' THEN 1 \
-           WHEN 'P' THEN 2 \
-           ELSE 3 \
-         END, o.name"
+        "SELECT * FROM (SELECT o.name, CASE o.type WHEN 'U' THEN 'TABLE' WHEN 'V' THEN 'VIEW' \
+         WHEN 'P' THEN 'PROCEDURE' WHEN 'SN' THEN 'SYNONYM' WHEN 'SO' THEN 'SEQUENCE' ELSE 'FUNCTION' END AS object_type, \
+         o.create_date, o.modify_date, CAST(ep.value AS nvarchar(max)) AS object_comment, s.name AS schema_name \
+         FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN sys.extended_properties ep ON ep.class = 1 AND ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = N'MS_Description' \
+         WHERE {schema_filter} AND o.type IN ({codes}) AND {visibility} \
+         UNION ALL SELECT t.name, 'TYPE', NULL, NULL, CAST(ep.value AS nvarchar(max)), s.name \
+         FROM sys.types t JOIN sys.schemas s ON s.schema_id = t.schema_id \
+         LEFT JOIN sys.extended_properties ep ON ep.class = 6 AND ep.major_id = t.user_type_id AND ep.minor_id = 0 AND ep.name = N'MS_Description' \
+         WHERE {schema_filter} AND t.is_user_defined = 1) AS objects \
+         ORDER BY CASE object_type WHEN 'TABLE' THEN 0 WHEN 'VIEW' THEN 1 WHEN 'PROCEDURE' THEN 2 WHEN 'FUNCTION' THEN 3 ELSE 4 END, object_type, name"
     )
 }
 
-pub async fn list_object_statistics(
-    client: &mut SqlServerClient,
-    schema: &str,
-) -> Result<Vec<ObjectStatistics>, String> {
+/// Exact sizes, but `sys.dm_db_partition_stats` requires VIEW DATABASE STATE.
+fn sqlserver_object_statistics_dmv_sql(schema: &str) -> String {
     let s = schema.replace('\'', "''");
     let object_visibility = sqlserver_visible_object_predicate();
-    let sql = format!(
+    format!(
         "SELECT o.name, \
                 SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.row_count ELSE 0 END) AS estimated_rows, \
                 SUM(ps.reserved_page_count) * 8192 AS total_bytes \
@@ -3638,8 +3678,58 @@ pub async fn list_object_statistics(
          WHERE s.name = '{s}' AND o.type = 'U' AND {object_visibility} \
          GROUP BY o.object_id, o.name \
          ORDER BY o.name"
-    );
-    let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
+    )
+}
+
+/// Same figures from catalog views, which only need the object to be visible to
+/// the login. Rows and bytes are aggregated separately: joining partitions to
+/// allocation units multiplies a partition row per allocation unit, which would
+/// count `rows` several times. LOB units key on partition_id, not hobt_id.
+fn sqlserver_object_statistics_catalog_sql(schema: &str) -> String {
+    let s = schema.replace('\'', "''");
+    let object_visibility = sqlserver_visible_object_predicate();
+    format!(
+        "SELECT o.name, \
+                ISNULL(pr.estimated_rows, 0) AS estimated_rows, \
+                ISNULL(sz.total_bytes, 0) AS total_bytes \
+         FROM sys.objects o \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN (SELECT p.object_id, SUM(p.rows) AS estimated_rows \
+                    FROM sys.partitions p WHERE p.index_id IN (0, 1) \
+                    GROUP BY p.object_id) pr ON pr.object_id = o.object_id \
+         LEFT JOIN (SELECT p.object_id, SUM(au.total_pages) * 8192 AS total_bytes \
+                    FROM sys.partitions p \
+                    JOIN sys.allocation_units au \
+                      ON (au.type IN (1, 3) AND au.container_id = p.hobt_id) \
+                      OR (au.type = 2 AND au.container_id = p.partition_id) \
+                    GROUP BY p.object_id) sz ON sz.object_id = o.object_id \
+         WHERE s.name = '{s}' AND o.type = 'U' AND {object_visibility} \
+         ORDER BY o.name"
+    )
+}
+
+pub async fn list_object_statistics(
+    client: &mut SqlServerClient,
+    schema: &str,
+) -> Result<Vec<ObjectStatistics>, String> {
+    // Without VIEW DATABASE STATE the DMV raises error 262 rather than returning
+    // no rows, so a login that reads the data still saw empty size columns.
+    let dmv_error =
+        match sqlserver_object_statistics_rows(client, schema, &sqlserver_object_statistics_dmv_sql(schema)).await {
+            Ok(statistics) => return Ok(statistics),
+            Err(error) => error,
+        };
+    sqlserver_object_statistics_rows(client, schema, &sqlserver_object_statistics_catalog_sql(schema))
+        .await
+        .map_err(|catalog_error| format!("{dmv_error}; catalog fallback: {catalog_error}"))
+}
+
+async fn sqlserver_object_statistics_rows(
+    client: &mut SqlServerClient,
+    schema: &str,
+    sql: &str,
+) -> Result<Vec<ObjectStatistics>, String> {
+    let stream = client.query(sql, &[]).await.map_err(|e| e.to_string())?;
     let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
     Ok(rows
         .iter()
@@ -3682,18 +3772,16 @@ pub struct SqlServerSynonymTarget {
     pub is_view: bool,
 }
 
-fn sqlserver_synonym_target_sql() -> &'static str {
-    // Only a base object in the current database can be read with the local catalog
-    // views, so synonyms that name another database or a linked server resolve to nothing.
-    "SELECT SCHEMA_NAME(o.schema_id) AS target_schema, o.name AS target_name, o.type AS target_type \
+pub fn sqlserver_synonym_target_sql() -> &'static str {
+    // Keep the stored base even when a local table/view cannot be resolved.
+    "SELECT SCHEMA_NAME(o.schema_id) AS target_schema, o.name AS target_name, o.type AS target_type, sn.base_object_name \
      FROM sys.synonyms sn \
      JOIN sys.schemas s ON s.schema_id = sn.schema_id \
-     JOIN sys.objects o ON o.object_id = OBJECT_ID(sn.base_object_name) \
-     WHERE s.name = COALESCE(NULLIF(@P1, N''), SCHEMA_NAME()) \
-       AND sn.name = @P2 \
+     LEFT JOIN sys.objects o ON o.object_id = OBJECT_ID(sn.base_object_name) \
        AND PARSENAME(sn.base_object_name, 4) IS NULL \
        AND (PARSENAME(sn.base_object_name, 3) IS NULL OR PARSENAME(sn.base_object_name, 3) = DB_NAME()) \
-       AND o.type IN ('U', 'V')"
+       AND o.type IN ('U', 'V') \
+     WHERE s.name = COALESCE(NULLIF(@P1, N''), SCHEMA_NAME()) AND sn.name = @P2"
 }
 
 /// Resolves `schema.name` to the table or view behind it when it is a synonym.
@@ -3705,7 +3793,6 @@ pub async fn resolve_synonym_target(
     schema: &str,
     name: &str,
 ) -> Result<Option<SqlServerSynonymTarget>, String> {
-    let schema = schema.trim();
     let rows = client
         .query(sqlserver_synonym_target_sql(), &[&schema, &name])
         .await
@@ -4096,10 +4183,9 @@ fn sqlserver_foreign_keys_sql(schema: &str, table: &str) -> String {
          JOIN sys.columns c ON fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id \
          JOIN sys.tables rt ON fkc.referenced_object_id = rt.object_id \
          JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id \
-         WHERE fk.parent_object_id = OBJECT_ID('{s}.{t}') \
+         WHERE fk.parent_object_id = {object_id} \
          ORDER BY fk.name, fkc.constraint_column_id",
-        s = schema.replace('\'', "''"),
-        t = table.replace('\'', "''")
+        object_id = sqlserver_object_id_expression(schema, table)
     )
 }
 
@@ -4211,6 +4297,55 @@ fn sqlserver_triggers_sql(schema: &str, table: &str) -> String {
         s = schema.replace('\'', "''"),
         t = table.replace('\'', "''")
     )
+}
+
+#[derive(Default)]
+pub struct SqlServerTableConstraintDdl {
+    pub schema: String,
+    pub primary_key: Option<String>,
+    pub unique_constraints: Vec<String>,
+    pub statements: Vec<String>,
+    pub restore_state: Vec<String>,
+}
+
+pub async fn get_table_constraint_ddl(
+    client: &mut SqlServerClient,
+    schema: &str,
+    table: &str,
+) -> Result<SqlServerTableConstraintDdl, String> {
+    // IndexInfo.is_unique describes keys usable for row editing, which excludes filtered unique indexes.
+    let prefix = format!("DECLARE @table_id int; SET @table_id = {};\n", sqlserver_object_id_expression(schema, table));
+    let catalog = include_str!("sqlserver-table-constraints.sql");
+    let rows = match sqlserver_index_rows(client, &format!("{prefix}{catalog}")).await {
+        Err(error) if sqlserver_filter_definition_missing(&error) => {
+            let legacy = catalog.replace("i.has_filter", "0").replace("i.filter_definition", "CAST(NULL AS nvarchar(max))");
+            sqlserver_index_rows(client, &format!("{prefix}{legacy}")).await
+        }
+        result => result,
+    }
+    .map_err(|error| format!("Cannot read SQL Server CHECK, key and index definitions: {error}"))?;
+    let mut ddl = SqlServerTableConstraintDdl::default();
+    for row in rows {
+        let kind = row.get::<&str, _>(0).unwrap_or("");
+        let name = row.get::<&str, _>(1).unwrap_or(table);
+        let definition = row.get::<&str, _>(2).filter(|value| !value.trim().is_empty()).ok_or_else(|| {
+            format!("Cannot export SQL Server {kind} {name:?}: definition is inaccessible or the index type is unsupported")
+        })?;
+        match kind {
+            "TABLE" => ddl.schema = definition.to_owned(),
+            "PRIMARY KEY" => ddl.primary_key = Some(definition.to_owned()),
+            "UNIQUE" => ddl.unique_constraints.push(definition.to_owned()),
+            "CHECK" | "INDEX" | "WARNING" => ddl.statements.push(definition.to_owned()),
+            _ => return Err(format!("Unexpected SQL Server DDL metadata kind {kind:?}")),
+        }
+        if let Some(statement) = row.get::<&str, _>(3) {
+            ddl.restore_state.push(statement.to_owned());
+        }
+    }
+    if ddl.schema.is_empty() {
+        return Err(format!("SQL Server table metadata is unavailable for {table:?}"));
+    }
+    Ok(ddl)
 }
 
 pub async fn list_constraints(
@@ -4648,26 +4783,34 @@ pub async fn execute_simple_batch_with_max_rows_metadata(
     sql: &str,
     max_rows: Option<usize>,
 ) -> Result<Vec<SqlServerBatchResult>, String> {
+    let mut results = Vec::new();
+    sqlserver_driver_result(simple_batch_results(client, sql, max_rows, &mut results)).await?;
+    Ok(results)
+}
+
+pub(crate) async fn simple_batch_results(
+    client: &mut SqlServerClient,
+    sql: &str,
+    max_rows: Option<usize>,
+    results: &mut Vec<SqlServerBatchResult>,
+) -> tiberius::Result<()> {
     let start = Instant::now();
     let result_offset = crate::query_result_sql::sqlserver_result_offset(sql);
     let layer = SqlServerTdsEventLayer::default();
     let captured = layer.clone();
-    let results = async {
-        let stream = sqlserver_driver_result(client.simple_query(sql)).await?;
-        sqlserver_driver_result(collect_ordered_result_sets_limited(
-            stream,
-            start,
-            max_rows,
-            result_offset,
-            captured,
-            sql,
-        ))
-        .await
+    async {
+        let stream = match client.simple_query(sql).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                push_sqlserver_ordered_events(results, &mut None, captured.take_events(), start);
+                return Err(error);
+            }
+        };
+        collect_ordered_result_sets_limited(stream, start, max_rows, result_offset, captured, sql, results).await
     }
     .with_subscriber(tracing_subscriber::registry().with(layer))
-    .await;
-    let mut results = results?;
-    for result in &mut results {
+    .await?;
+    for result in results.iter_mut() {
         strip_dbx_sqlserver_row_number_column(&mut result.result, sql);
     }
 
@@ -4696,7 +4839,7 @@ pub async fn execute_simple_batch_with_max_rows_metadata(
         });
     }
 
-    Ok(results)
+    Ok(())
 }
 
 async fn execute_simple_batch_first_result_with_max_rows(
@@ -5013,6 +5156,7 @@ pub async fn manual_transaction_status(client: &mut SqlServerClient) -> Result<M
         .await?;
         client.server_major_version = version
             .iter()
+            .filter(|result| !result.server_message)
             .find_map(|result| result.result.rows.first())
             .and_then(|row| row.first())
             .and_then(serde_json::Value::as_str)
@@ -5036,6 +5180,7 @@ pub async fn manual_transaction_status(client: &mut SqlServerClient) -> Result<M
     .map_err(manual_transaction_status_error)?;
     results
         .iter()
+        .filter(|result| !result.server_message)
         .find_map(|result| result.result.rows.first())
         .and_then(|row| {
             Some(ManualTransactionStatus {
@@ -5163,6 +5308,19 @@ fn first_sql_tokens(sql: &str, limit: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sql_server_2000_catalog_is_only_used_when_sys_servers_is_missing() {
+        use super::{is_missing_catalog_object, LINKED_SERVERS_LEGACY_SQL, LINKED_SERVERS_SQL};
+        assert!(LINKED_SERVERS_SQL.contains("FROM sys.servers"));
+        assert!(LINKED_SERVERS_LEGACY_SQL.contains("FROM master.dbo.sysservers"));
+        assert!(LINKED_SERVERS_LEGACY_SQL.contains("providername AS provider"));
+        assert!(LINKED_SERVERS_LEGACY_SQL.contains("srvid <> 0 AND isremote = 0"));
+        assert!(is_missing_catalog_object("Invalid object name 'sys.servers'."));
+        assert!(is_missing_catalog_object("对象名 'sys.servers' 无效。 (code: 208, state: 1, class: 16)"));
+        assert!(!is_missing_catalog_object("目录不可见。 (code: 229, state: 1, class: 14)"));
+        assert!(!is_missing_catalog_object("Login failed for user 'sa'."));
+    }
+
     #[test]
     fn init_script_splits_go_batches_and_keeps_module_batches() {
         assert_eq!(
@@ -6051,7 +6209,44 @@ mod tests {
         for params in [None, Some(""), Some("applicationName=dbx"), Some("integratedSecurity=true")] {
             assert_eq!(super::sqlserver_authentication_mode(params).unwrap(), Mode::SqlServer);
         }
-        assert_eq!(Mode::SqlServer.auth_method("alice", "secret").unwrap(), AuthMethod::sql_server("alice", "secret"));
+        assert_eq!(
+            futures::executor::block_on(Mode::SqlServer.auth_method("alice", "secret", Duration::ZERO)).unwrap(),
+            AuthMethod::sql_server("alice", "secret")
+        );
+    }
+
+    #[test]
+    fn sqlserver_authentication_selects_entra_with_strict_tls() {
+        use super::SqlServerAuthenticationMode as Mode;
+        use crate::entra::EntraAuth;
+        assert_eq!(
+            super::sqlserver_authentication_mode(Some("authentication=ActiveDirectoryInteractive")).unwrap(),
+            Mode::Entra(EntraAuth::Interactive)
+        );
+        for mixed in [
+            "sqlserverAuth=windows&authentication=ActiveDirectoryDefault",
+            "sqlserverAuth=sql;authentication=ActiveDirectoryInteractive",
+        ] {
+            assert!(super::sqlserver_authentication_mode(Some(mixed)).unwrap_err().contains("Conflicting"), "{mixed}");
+        }
+        let entra = Some("authentication=ActiveDirectoryDefault");
+        assert!(super::validate_sqlserver_authentication(entra, None).is_ok());
+        assert!(super::validate_sqlserver_authentication(entra, Some(super::SQLSERVER_LEGACY_DRIVER_PROFILE)).is_err());
+        assert!(super::validate_sqlserver_authentication(
+            Some("authentication=ActiveDirectoryDefault&encrypt=false"),
+            None
+        )
+        .unwrap_err()
+        .contains("Microsoft Entra authentication requires TLS"));
+        // The token is a bearer credential, so the server certificate is verified unless trust is opted into.
+        assert!(matches!(
+            super::sqlserver_tls_policy(Mode::Entra(EntraAuth::Default), None),
+            Ok(super::SqlServerTlsPolicy::RequiredVerified(_))
+        ));
+        assert_eq!(
+            super::sqlserver_tls_policy(Mode::Entra(EntraAuth::Interactive), Some("trustServerCertificate=true")),
+            Ok(super::SqlServerTlsPolicy::RequiredTrustServerCertificate)
+        );
     }
 
     #[test]
@@ -6121,7 +6316,15 @@ mod tests {
                 None
             )
             .is_ok());
-            assert_eq!(Mode::Windows.auth_method("ignored-user", "ignored-password").unwrap(), AuthMethod::Integrated);
+            assert_eq!(
+                futures::executor::block_on(Mode::Windows.auth_method(
+                    "ignored-user",
+                    "ignored-password",
+                    Duration::ZERO
+                ))
+                .unwrap(),
+                AuthMethod::Integrated
+            );
         }
         #[cfg(not(windows))]
         {
@@ -6130,7 +6333,12 @@ mod tests {
                 super::SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR
             );
             assert_eq!(
-                Mode::Windows.auth_method("ignored-user", "ignored-password").unwrap_err(),
+                futures::executor::block_on(Mode::Windows.auth_method(
+                    "ignored-user",
+                    "ignored-password",
+                    Duration::ZERO
+                ))
+                .unwrap_err(),
                 super::SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR
             );
         }
@@ -7113,7 +7321,7 @@ mod tests {
         assert!(sql.contains("fk.delete_referential_action"));
         assert!(sql.contains("fk.update_referential_action"));
         assert!(sql.contains("sys.foreign_keys fk"));
-        assert!(sql.contains("OBJECT_ID('d''bo.t''able')"));
+        assert!(sql.contains("OBJECT_ID(QUOTENAME(N'd''bo') + N'.' + QUOTENAME(N't''able'))"));
         assert!(sql.contains("ORDER BY fk.name, fkc.constraint_column_id"));
     }
 
@@ -7320,8 +7528,12 @@ mod tests {
 
     #[test]
     fn sqlserver_list_objects_sql_includes_timestamps() {
-        let sql = sqlserver_list_objects_sql("dbo");
+        let sql = sqlserver_list_objects_sql("dbo", false);
 
+        assert!(sql.contains("WHEN 'SO' THEN 'SEQUENCE'"));
+        assert!(sql.contains("WHEN 'SN' THEN 'SYNONYM'"));
+        assert!(sql.contains("ep.class = 6 AND ep.major_id = t.user_type_id"));
+        assert!(sql.contains("t.is_user_defined = 1"));
         assert!(sql.contains("create_date"));
         assert!(sql.contains("modify_date"));
     }
@@ -7332,7 +7544,7 @@ mod tests {
 
         assert_eq!(predicate, "(o.is_ms_shipped = 0 OR s.name = 'cdc')");
         assert!(sqlserver_list_tables_sql("cdc", None, Some(200), None).contains(predicate));
-        assert!(sqlserver_list_objects_sql("cdc").contains(predicate));
+        assert!(sqlserver_list_objects_sql("cdc", false).contains(predicate));
     }
 
     #[test]
@@ -9225,5 +9437,34 @@ mod tests {
         );
 
         client.simple_query("DROP TABLE #dbx_mixed_srid").await.unwrap().into_results().await.unwrap();
+    }
+
+    #[test]
+    fn sqlserver_object_statistics_catalog_sql_avoids_privileged_views() {
+        let sql = super::sqlserver_object_statistics_catalog_sql("dbo");
+
+        // The whole point of the fallback: no DMV, so no VIEW DATABASE STATE.
+        assert!(!sql.contains("dm_db_partition_stats"));
+        assert!(sql.contains("sys.partitions"));
+        assert!(sql.contains("sys.allocation_units"));
+        assert!(sql.contains("s.name = 'dbo'"));
+        assert!(sql.contains("o.type = 'U'"));
+        // LOB allocation units key on partition_id; the others on hobt_id.
+        assert!(sql.contains("au.type IN (1, 3) AND au.container_id = p.hobt_id"));
+        assert!(sql.contains("au.type = 2 AND au.container_id = p.partition_id"));
+        // Rows are aggregated apart from bytes so allocation units cannot
+        // multiply a partition's row count.
+        assert!(sql.contains("SUM(p.rows) AS estimated_rows"));
+        assert!(!sql.contains("SUM(CASE WHEN p.index_id"));
+    }
+
+    #[test]
+    fn sqlserver_object_statistics_sql_variants_quote_the_schema() {
+        for sql in
+            [super::sqlserver_object_statistics_dmv_sql("it's"), super::sqlserver_object_statistics_catalog_sql("it's")]
+        {
+            assert!(sql.contains("s.name = 'it''s'"));
+        }
+        assert!(super::sqlserver_object_statistics_dmv_sql("dbo").contains("dm_db_partition_stats"));
     }
 }

@@ -13,7 +13,7 @@ use sqlparser::dialect::{
     SparkSqlDialect,
 };
 use sqlparser::keywords::Keyword;
-use sqlparser::parser::{Parser, ParserError};
+use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer};
 
 use crate::models::connection::DatabaseType;
@@ -242,7 +242,7 @@ pub fn analyze_sql_references(sql: &str, dialect: Option<&str>) -> Result<SqlRef
         "postgres" => Parser::parse_sql(&PostgreSqlDialect {}, &parser_sql),
         "mysql" => parse_mysql(&parser_sql),
         "sqlite" => Parser::parse_sql(&SQLiteDialect {}, &parser_sql),
-        "sqlserver" => parse_sqlserver(&parser_sql),
+        "sqlserver" => parse_sqlserver(&parser_sql, SqlServerParseMode::References),
         "clickhouse" => Parser::parse_sql(&ClickHouseDialect {}, &parser_sql),
         "duckdb" => Parser::parse_sql(&DuckDbDialect {}, &parser_sql),
         "spark" => parse_spark_sql(&parser_sql),
@@ -272,6 +272,18 @@ pub fn analyze_sql_references(sql: &str, dialect: Option<&str>) -> Result<SqlRef
         },
     };
 
+    Ok(analyze_parsed_statements(statements, normalized_dialect))
+}
+
+pub(crate) fn analyze_sqlserver_editor_batch(sql: &str) -> Result<SqlReferenceAnalysis, String> {
+    let statements = parse_sqlserver(sql, SqlServerParseMode::Syntax).map_err(|error| error.to_string())?;
+    Ok(analyze_parsed_statements(statements, NormalizedDialect::scoped("sqlserver")))
+}
+
+fn analyze_parsed_statements(
+    statements: Vec<Statement>,
+    normalized_dialect: NormalizedDialect,
+) -> SqlReferenceAnalysis {
     let mut analyzer = Analyzer {
         is_mysql: normalized_dialect.id == "mysql",
         is_sqlserver: normalized_dialect.id == "sqlserver",
@@ -301,7 +313,7 @@ pub fn analyze_sql_references(sql: &str, dialect: Option<&str>) -> Result<SqlRef
     if matches!(normalized_dialect.id, "mysql" | "sqlite" | "duckdb" | "clickhouse" | "spark") {
         analysis.group_by_violations.clear();
     }
-    Ok(analysis)
+    analysis
 }
 
 /// Recover MySQL syntax gaps after normal parsing fails. Keep original token
@@ -578,22 +590,45 @@ fn is_mysql_table_comment(tokens: &[TokenWithSpan]) -> bool {
     matches!(parser.next_token().token, Token::EOF)
 }
 
-fn parse_sqlserver(sql: &str) -> Result<Vec<Statement>, ParserError> {
+enum SqlServerParseMode {
+    References,
+    Syntax,
+}
+
+fn parse_sqlserver(sql: &str, mode: SqlServerParseMode) -> Result<Vec<Statement>, ParserError> {
     let dialect = MsSqlDialect {};
+    let parse = |tokens| {
+        let mut parser = Parser::new(&dialect);
+        if matches!(mode, SqlServerParseMode::Syntax) {
+            // T-SQL batches commonly omit semicolons between statements.
+            parser =
+                parser.with_options(ParserOptions { require_semicolon_stmt_delimiter: false, ..Default::default() });
+        }
+        parser.with_tokens_with_locations(tokens).parse_statements()
+    };
     let mut tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
+    if matches!(mode, SqlServerParseMode::Syntax) {
+        // sqlparser can read OPTION (...) as a table alias and its column definitions.
+        for (index, token) in tokens.iter().enumerate() {
+            if unquoted_token_word_eq(token, "OPTION") && sqlserver_query_hint_range(&tokens, index).is_some() {
+                return Err(ParserError::ParserError(format!("Unsupported T-SQL query hint{}", token.span.start)));
+            }
+        }
+    }
     normalize_sqlserver_create_proc_tokens(&mut tokens);
-    match Parser::new(&dialect).with_tokens_with_locations(tokens).parse_statements() {
+    match parse(tokens) {
         Ok(statements) => Ok(statements),
         Err(error) => {
             let mut fallback_tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
             normalize_sqlserver_create_proc_tokens(&mut fallback_tokens);
             let mut changed = normalize_sqlserver_cursor_tokens(&mut fallback_tokens);
             changed |= normalize_sqlserver_alter_table_add_tokens(&mut fallback_tokens);
-            changed |= remove_sqlserver_query_hint_tokens(&mut fallback_tokens);
+            // Reference recovery skips hint contents. A syntax check must actually parse them.
+            if matches!(mode, SqlServerParseMode::References) {
+                changed |= remove_sqlserver_query_hint_tokens(&mut fallback_tokens);
+            }
             if changed {
-                if let Ok(statements) =
-                    Parser::new(&dialect).with_tokens_with_locations(fallback_tokens).parse_statements()
-                {
+                if let Ok(statements) = parse(fallback_tokens) {
                     return Ok(statements);
                 }
             }

@@ -1,5 +1,6 @@
 import type { DatabaseType, TreeNode } from "@/types/database";
 import { xuguDependencyProvider } from "@/lib/database/xuguObjectDependencies";
+import { sqlServerDependencyProvider } from "@/lib/database/sqlServerObjectDependencies";
 import { oracleDependencyProvider, dmTriggerDependencyProvider } from "@/lib/database/oracleObjectDependencies";
 import { supportsTypeObjectSource } from "@/lib/database/databaseObjectCapabilities";
 
@@ -28,6 +29,7 @@ const PROVIDERS: Partial<Record<DatabaseType, DatabaseDependencyProvider>> = {
   oracle: oracleDependencyProvider,
   "oceanbase-oracle": oracleDependencyProvider,
   dameng: dmTriggerDependencyProvider,
+  sqlserver: sqlServerDependencyProvider,
 };
 
 export function databaseDependencyProviderFor(databaseType?: DatabaseType): DatabaseDependencyProvider | null {

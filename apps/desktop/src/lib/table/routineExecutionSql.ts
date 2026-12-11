@@ -39,6 +39,16 @@ export function buildProcedureExecutionSql(options: BuildRoutineExecutionSqlOpti
   return buildProcedureExecutionSqlFromValues({ ...options, parameters: [] });
 }
 
+export function buildSqlServerFunctionExecutionSql(options: BuildRoutineExecutionSqlOptions & { parameters: RoutineParameterValue[]; tableValued?: boolean }): string {
+  const routine = qualifiedRoutineName({ ...options, databaseType: "sqlserver", schema: options.schema || "dbo" });
+  const args = options.parameters
+    .filter(acceptsRoutineInput)
+    .sort((a, b) => a.ordinal - b.ordinal)
+    .map((parameter) => (parameter.hasDefault && parameter.useDefault ? "DEFAULT" : routineParameterSqlValue("sqlserver", parameter)));
+  const call = `${routine}(${args.join(", ")})`;
+  return options.tableValued ? `SELECT *\nFROM ${call};` : `SELECT ${call} AS [Result];`;
+}
+
 export function buildProcedureExecutionSqlFromValues(options: BuildRoutineExecutionSqlOptions & { parameters: RoutineParameterValue[] }): string {
   const routine = qualifiedRoutineName(options);
   const sortedParameters = [...options.parameters].sort((a, b) => a.ordinal - b.ordinal);
@@ -104,6 +114,7 @@ export function routineParameterSqlValue(databaseType: DatabaseType | undefined,
   if (raw.trim() === "") return "NULL";
   if (looksLikeNumericType(parameter.dataType)) return raw.trim();
   if (looksLikeBooleanType(parameter.dataType)) return normalizeBooleanLiteral(raw, databaseType);
+  if (databaseType === "sqlserver" && /^(?:nvarchar|nchar|ntext|sysname)\b/i.test(parameter.dataType)) return `N${quoteSqlString(raw)}`;
   return quoteSqlString(raw);
 }
 
@@ -166,12 +177,8 @@ function buildSqlServerProcedureExecutionSql(routine: string, sortedParameters: 
     if (returnsRoutineOutput(parameter) || !shouldIncludeParameter(parameter)) return [];
     return [`${sqlServerParameterName(parameter.name)} = ${routineParameterSqlValue("sqlserver", parameter)}`];
   });
-  const statements = [...declarations, args.length > 0 ? `EXEC ${routine} ${args.join(", ")};` : `EXEC ${routine};`];
-
-  if (outputBindings.size > 0) {
-    statements.push(`SELECT ${[...outputBindings.values()].map(({ variableName, alias }) => `${variableName} AS ${alias}`).join(", ")};`);
-  }
-  return statements.join("\n");
+  const outputs = ["@dbx_return_value AS [Return Value]", ...Array.from(outputBindings.values(), ({ variableName, alias }) => `${variableName} AS ${alias}`)];
+  return [...declarations, "DECLARE @dbx_return_value int;", `EXEC @dbx_return_value = ${routine}${args.length ? ` ${args.join(", ")}` : ""};`, `SELECT ${outputs.join(", ")};`].join("\n");
 }
 
 function buildOracleProcedureExecutionSql(databaseType: "oracle" | "oceanbase-oracle", routine: string, sortedParameters: RoutineParameterValue[]): string {

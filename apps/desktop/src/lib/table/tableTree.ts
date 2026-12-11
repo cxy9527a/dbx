@@ -776,13 +776,15 @@ export function buildSimpleObjectTreeNodes({ nodeId, connectionId, database, sch
       continue;
     }
 
-    const name = schemaIndex || postgresSequence ? obj.name : normalizeDatabaseObjectName(obj.name);
+    const exactIdentifier = schemaIndex || postgresSequence || databaseType === "sqlserver";
+    const name = exactIdentifier ? obj.name : normalizeDatabaseObjectName(obj.name);
     if (!name) continue;
 
-    const childSchema = schemaIndex || postgresSequence ? (obj.schema ?? schema) : obj.schema ? normalizeDatabaseObjectName(obj.schema) : schema;
+    const childSchema = exactIdentifier ? (obj.schema ?? schema) : obj.schema ? normalizeDatabaseObjectName(obj.schema) : schema;
     const signature = obj.signature?.trim() || "";
-    const triggerParentName = schemaIndex ? (obj.parent_name ?? undefined) : objectType === "TRIGGER" && obj.parent_name ? normalizeDatabaseObjectName(obj.parent_name) : undefined;
-    const triggerParentSchema = schemaIndex ? (obj.parent_schema ?? undefined) : objectType === "TRIGGER" && obj.parent_schema ? normalizeDatabaseObjectName(obj.parent_schema) : undefined;
+    const exactParent = schemaIndex || (databaseType === "sqlserver" && objectType === "TRIGGER");
+    const triggerParentName = exactParent ? (obj.parent_name ?? undefined) : objectType === "TRIGGER" && obj.parent_name ? normalizeDatabaseObjectName(obj.parent_name) : undefined;
+    const triggerParentSchema = exactParent ? (obj.parent_schema ?? undefined) : objectType === "TRIGGER" && obj.parent_schema ? normalizeDatabaseObjectName(obj.parent_schema) : undefined;
     const dedupeKey = `${exactObjectIdentityKey(objectType, childSchema, name, signature)}\0${triggerParentName || ""}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -1110,7 +1112,7 @@ export function buildGroupedObjectTreeNodes({
     // bucket so the child builders below cannot fold `\` orders \`` into
     // `\`orders\``.
     const exactIdentifier = isTableLikeObjectKind(t);
-    const exactIdentity = schemaIndex || postgresSequence || exactIdentifier;
+    const exactIdentity = schemaIndex || postgresSequence || exactIdentifier || databaseType === "sqlserver";
     const name = exactIdentity ? obj.name : normalizeDatabaseObjectName(obj.name);
     if (!name.trim()) continue;
     const objectSchema = exactIdentity ? (obj.schema ?? schema ?? "") : obj.schema ? normalizeDatabaseObjectName(obj.schema) : schema || "";
@@ -1145,14 +1147,15 @@ export function buildGroupedObjectTreeNodes({
           const objectType = normalizeObjectType(obj.object_type);
           const schemaIndex = objectType === "INDEX" && supportsSchemaIndexManagement(databaseType);
           const postgresSequence = objectType === "SEQUENCE" && databaseType === "postgres";
-          const exactChildIdentifier = isTableLikeObjectKind(objectType);
+          const exactChildIdentifier = databaseType === "sqlserver" || isTableLikeObjectKind(objectType);
           const childSchema = schemaIndex || postgresSequence || exactChildIdentifier ? (obj.schema ?? schema) : obj.schema ? normalizeDatabaseObjectName(obj.schema) : schema;
           const childType = typeof def.childType === "function" ? def.childType(objectType) : def.childType;
           const objectTypeSuffix = objectType === "PACKAGE" || objectType === "PACKAGE_BODY" || objectType === "TYPE" || objectType === "TYPE_BODY" ? `:${objectType}` : "";
           const signature = obj.signature?.trim() || "";
           const signatureIdPart = signature && (objectType === "FUNCTION" || objectType === "PROCEDURE") ? `:${signature}` : "";
-          const triggerParentName = schemaIndex ? (obj.parent_name ?? undefined) : (objectType === "TRIGGER" || objectType === "INDEX") && obj.parent_name ? normalizeDatabaseObjectName(obj.parent_name) : undefined;
-          const triggerParentSchema = schemaIndex ? (obj.parent_schema ?? undefined) : objectType === "TRIGGER" && obj.parent_schema ? normalizeDatabaseObjectName(obj.parent_schema) : undefined;
+          const exactParent = schemaIndex || (databaseType === "sqlserver" && objectType === "TRIGGER");
+          const triggerParentName = exactParent ? (obj.parent_name ?? undefined) : (objectType === "TRIGGER" || objectType === "INDEX") && obj.parent_name ? normalizeDatabaseObjectName(obj.parent_name) : undefined;
+          const triggerParentSchema = exactParent ? (obj.parent_schema ?? undefined) : objectType === "TRIGGER" && obj.parent_schema ? normalizeDatabaseObjectName(obj.parent_schema) : undefined;
           return {
             id: schemaIndex ? `${nodeId}:${def.key}:${JSON.stringify([childSchema, obj.name, triggerParentSchema, triggerParentName])}` : `${nodeId}:${def.key}:${childSchema ? `${childSchema}:` : ""}${obj.name}${signatureIdPart}${triggerParentName ? `:${triggerParentName}` : ""}${objectTypeSuffix}`,
             label: signature && (objectType === "FUNCTION" || objectType === "PROCEDURE") ? `${obj.name}(${signature})` : triggerParentName ? `${obj.name} (${triggerParentName})` : postgresSequence ? normalizeDatabaseObjectName(obj.name) || obj.name : obj.name,

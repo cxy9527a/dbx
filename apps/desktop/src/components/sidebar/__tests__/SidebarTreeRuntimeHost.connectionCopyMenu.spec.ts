@@ -109,6 +109,28 @@ describe("SidebarTreeRuntimeHost connection copy menu (#16161)", () => {
     vi.clearAllMocks();
   });
 
+  it("routes linked server creation to the instance and properties to the selected remote", async () => {
+    const id = "instance";
+    const remote: TreeNode = { id: `${id}:__linked_servers:West`, type: "linked-server", connectionId: id, linkedServer: "West", label: "West" };
+    const directory: TreeNode = { id: `${id}:__linked_servers`, type: "linked-server-root", connectionId: id, label: "tree.linkedServers", children: [remote] };
+    const instance = connectionNode(id, "Instance");
+    instance.children = [{ id: `${id}:__server_objects`, type: "sqlserver-server-objects", connectionId: id, label: "tree.serverObjects", children: [directory] }];
+    const host = await mountHost(instance, { groups: [], order: [{ type: "connection", id }] }, [{ ...mysqlConnection, id, db_type: "sqlserver", driver_profile: "sqlserver" }]);
+    const store = useConnectionStore();
+    store.treeNodes = [instance];
+    for (const target of [instance, directory, remote]) {
+      const menu = host.buildContextMenu(target);
+      const create = menu.find((item) => item.sidebarActionId === "contextMenu.sqlServerNewLinkedServer");
+      const properties = menu.find((item) => item.sidebarActionId === "contextMenu.sqlServerLinkedServerProperties");
+      expect(target === remote ? create : properties).toBeUndefined();
+      const action = (target === remote ? properties : create)?.action;
+      expect(action).toBeTypeOf("function");
+      await action?.();
+      expect(store.sqlServerLinkedServerSource).toEqual({ connectionId: id, server: target === remote ? "West" : null });
+      store.sqlServerLinkedServerSource = null;
+    }
+  });
+
   it("offers Name, Full Path and Connection ID for a grouped connection", async () => {
     const node = connectionNode("conn-mysql", "MySQL Test");
     const host = await mountHost(node, groupedLayout);

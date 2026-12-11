@@ -6,7 +6,10 @@ import { routineParametersFromResult, routineParametersQuery } from "../../apps/
 test("builds procedure execution templates for common dialect families", () => {
   assert.equal(buildProcedureExecutionSql({ databaseType: "postgres", schema: "public", routineName: "refresh_stats" }), 'CALL "public"."refresh_stats"();');
   assert.equal(buildProcedureExecutionSql({ databaseType: "mysql", schema: "app", routineName: "refresh_stats" }), "CALL `refresh_stats`();");
-  assert.equal(buildProcedureExecutionSql({ databaseType: "sqlserver", schema: "dbo", routineName: "refresh_stats" }), "EXEC [dbo].[refresh_stats];");
+  assert.equal(
+    buildProcedureExecutionSql({ databaseType: "sqlserver", schema: "dbo", routineName: "refresh_stats" }),
+    "DECLARE @dbx_return_value int;\nEXEC @dbx_return_value = [dbo].[refresh_stats];\nSELECT @dbx_return_value AS [Return Value];",
+  );
   assert.equal(buildProcedureExecutionSql({ databaseType: "dameng", schema: "SYSDBA", routineName: "refresh_stats" }), 'BEGIN\n  "SYSDBA"."refresh_stats"();\nEND;');
   assert.equal(buildProcedureExecutionSql({ databaseType: "databend", schema: "default", routineName: "refresh_stats" }), "CALL PROCEDURE refresh_stats();");
 });
@@ -38,8 +41,9 @@ test("builds procedure execution templates from parameter values", () => {
     }),
     [
       "DECLARE @dbx_output_4 text;",
-      "EXEC [dbo].[refresh_stats] @p_message = 'it''s ready', @p_count = 3, @p_debug = 1, @p_result = @dbx_output_4 OUTPUT;",
-      "SELECT @dbx_output_4 AS [p_result];",
+      "DECLARE @dbx_return_value int;",
+      "EXEC @dbx_return_value = [dbo].[refresh_stats] @p_message = 'it''s ready', @p_count = 3, @p_debug = 1, @p_result = @dbx_output_4 OUTPUT;",
+      "SELECT @dbx_return_value AS [Return Value], @dbx_output_4 AS [p_result];",
     ].join("\n"),
   );
 });

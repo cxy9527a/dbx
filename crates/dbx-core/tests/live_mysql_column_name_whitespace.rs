@@ -63,6 +63,7 @@ fn change_options(table_name: &str, columns: Vec<EditableStructureColumn>) -> Ta
         primary_key_change: None,
         oracle_foreign_key_changes: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
     }
 }
 

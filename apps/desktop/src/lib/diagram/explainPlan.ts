@@ -414,9 +414,21 @@ export function sqlServerExplainResult(results: QueryResult[]): { result?: Query
 function parseSqlServerExplain(result: QueryResult): ParsedExplainPlan {
   const raw = firstSqlServerShowplanXml(result);
   if (!raw) throw new Error("SQL Server did not return ShowPlan XML");
-  if (typeof DOMParser === "undefined") throw new Error("XML parser is unavailable");
+  const statements = parseSqlServerPlanStatements(raw);
+  const nodes = statements.flatMap((statement) => statement.nodes);
+  if (!nodes.length) throw new Error("SQL Server ShowPlan XML contains no RelOp nodes");
+  return { databaseType: "sqlserver", raw, nodes };
+}
 
-  if (!hasBalancedXmlTags(raw)) throw new Error("Invalid SQL Server ShowPlan XML");
+export interface SqlServerPlanStatement {
+  text: string;
+  queryHash: string;
+  nodes: ExplainPlanNode[];
+}
+
+export function parseSqlServerPlanStatements(raw: string, fromFile = false): SqlServerPlanStatement[] {
+  if (typeof DOMParser === "undefined") throw new Error("XML parser is unavailable");
+  if (!hasBalancedXmlTags(raw, fromFile)) throw new Error("Invalid SQL Server ShowPlan XML");
   const parserIssues: string[] = [];
   type XmlParserConstructor = new (options?: { onError?: (level: string, message: string) => void }) => DOMParser;
   const Parser = DOMParser as unknown as XmlParserConstructor;
@@ -438,30 +450,60 @@ function parseSqlServerExplain(result: QueryResult): ParsedExplainPlan {
   const rootName = document.documentElement.localName || document.documentElement.nodeName.split(":").pop();
   if (rootName !== "ShowPlanXML") throw new Error("Invalid SQL Server ShowPlan XML root element");
 
-  const relOps = xmlElements(document, "RelOp");
-  if (relOps.length === 0) throw new Error("SQL Server ShowPlan XML contains no RelOp nodes");
-  const roots = relOps.filter((element) => !hasRelOpAncestor(element));
-  if (roots.length === 0) throw new Error("SQL Server ShowPlan XML contains no root RelOp node");
-  return {
-    databaseType: "sqlserver",
-    raw,
-    nodes: roots.map(parseSqlServerRelOp),
-  };
+  const rootElement = document.documentElement;
+  if (fromFile && rootElement.namespaceURI && rootElement.namespaceURI !== "http://schemas.microsoft.com/sqlserver/2004/07/showplan") throw new Error("Invalid SQL Server ShowPlan namespace");
+  const statements = new Map<Element, SqlServerPlanStatement>();
+  const stack: { element: Element; owner: Element; insideOp: boolean }[] = [{ element: rootElement, owner: rootElement, insideOp: false }];
+  function statement(owner: Element): SqlServerPlanStatement {
+    let item = statements.get(owner);
+    if (!item) {
+      item = { text: owner.getAttribute("StatementText") ?? "", queryHash: owner.getAttribute("QueryHash") ?? "", nodes: [] };
+      statements.set(owner, item);
+    }
+    return item;
+  }
+  while (stack.length) {
+    const { element, owner, insideOp } = stack.pop()!;
+    if (element.namespaceURI !== rootElement.namespaceURI) continue;
+    const isStatement = element.localName.startsWith("Stmt") && (element.parentNode as Element | null)?.localName === "Statements";
+    const current = isStatement ? element : owner;
+    if (isStatement) statement(current);
+    const isOp = element.localName === "RelOp";
+    if (isOp && !insideOp) statement(current).nodes.push(parseSqlServerRelOp(element));
+    const children = elementChildren(element);
+    for (let i = children.length - 1; i >= 0; i--) stack.push({ element: children[i], owner: current, insideOp: !isStatement && (insideOp || isOp) });
+  }
+  if (fromFile && !statements.size) throw new Error("SQL Server ShowPlan XML contains no statements");
+  return [...statements.values()];
 }
 
-function hasBalancedXmlTags(xml: string): boolean {
+export class SqlPlanComplexityError extends Error {}
+
+function hasBalancedXmlTags(xml: string, fromFile: boolean): boolean {
   const stack: string[] = [];
-  const tokens = xml.match(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[^>]*\?>|<!DOCTYPE[^>]*>|<\/?[A-Za-z_][\w:.-]*(?:\s[^<>]*?)?\/?>/gi);
-  if (!tokens || xml.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[^>]*\?>|<!DOCTYPE[^>]*>|<\/?[A-Za-z_][\w:.-]*(?:\s[^<>]*?)?\/?>/gi, "").includes("<")) return false;
-  for (const token of tokens) {
-    if (token.startsWith("<!--") || token.startsWith("<![CDATA[") || token.startsWith("<?") || /^<!DOCTYPE/i.test(token)) continue;
-    const closing = /^<\//.test(token);
-    const selfClosing = /\/\s*>$/.test(token);
-    const name = token.match(/^<\/?([A-Za-z_][\w:.-]*)/)?.[1];
-    if (!name) return false;
+  const tag = /<(\/?)([A-Za-z_][\w:.-]*)(?:\s(?:[^<>"']|"[^"<]*"|'[^'<]*')*)?\/?>/y;
+  let elements = 0;
+  let operators = 0;
+  let offset = 0;
+  while ((offset = xml.indexOf("<", offset)) !== -1) {
+    const end = xml.startsWith("<!--", offset) ? "-->" : xml.startsWith("<![CDATA[", offset) ? "]]>" : xml.startsWith("<?", offset) ? "?>" : null;
+    if (end) {
+      const close = xml.indexOf(end, offset + 2);
+      if (close < 0) return false;
+      offset = close + end.length;
+      continue;
+    }
+    tag.lastIndex = offset;
+    const match = tag.exec(xml);
+    if (!match) return false;
+    offset = tag.lastIndex;
+    const [, closing, name] = match;
     if (closing) {
       if (stack.pop() !== name) return false;
-    } else if (!selfClosing) stack.push(name);
+    } else {
+      if (fromFile && (++elements > 150_000 || stack.length >= 256 || (/(?:^|:)RelOp$/.test(name) && ++operators > 5000))) throw new SqlPlanComplexityError();
+      if (!match[0].endsWith("/>")) stack.push(name);
+    }
   }
   return stack.length === 0;
 }
@@ -582,6 +624,7 @@ function planRegionElements(root: Element, localName: string): Element[] {
   const matches: Element[] = [];
   const visit = (element: Element) => {
     for (const child of elementChildren(element)) {
+      if (child.namespaceURI !== root.namespaceURI || child.localName === "Statements") continue;
       if (child.localName === "RelOp") {
         if (localName === "RelOp") matches.push(child);
         continue;
@@ -596,15 +639,6 @@ function planRegionElements(root: Element, localName: string): Element[] {
 
 function xmlElements(root: Document | Element, localName: string): Element[] {
   return Array.from(root.getElementsByTagNameNS("*", localName));
-}
-
-function hasRelOpAncestor(element: Element): boolean {
-  let parent = element.parentNode;
-  while (parent) {
-    if (parent.nodeType === 1 && (parent as Element).localName === "RelOp") return true;
-    parent = parent.parentNode;
-  }
-  return false;
 }
 
 function elementChildren(element: Element): Element[] {

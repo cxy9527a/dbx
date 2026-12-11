@@ -2068,11 +2068,26 @@ fn dollar_quote_tag_at_str(sql: &str, index: usize) -> Option<String> {
 
 pub fn split_sql_batches(sql: &str) -> Vec<String> {
     let ranges = split_sql_batch_ranges(sql, SqlDialectProfile::sql_server());
-    if ranges.is_empty() {
-        let trimmed = sql.trim();
-        return if trimmed.is_empty() { Vec::new() } else { vec![trimmed.to_string()] };
-    }
     ranges.into_iter().map(|range| range.text).collect()
+}
+
+const MAX_SQLSERVER_GO_REPEAT: usize = 10_000;
+
+pub fn validate_sqlserver_go_counts(sql: &str) -> Result<(), String> {
+    let mut scanner = SqlScanner::with_profile(SqlDialectProfile::sql_server());
+    let mut offset = 0;
+    for (index, line) in sql.split_inclusive('\n').enumerate() {
+        if !scanner.is_masked()
+            && go_batch_repeat_count(line).is_some_and(|count| !(1..=MAX_SQLSERVER_GO_REPEAT).contains(&count))
+        {
+            return Err(format!("GO repeat count on line {} must be between 1 and {MAX_SQLSERVER_GO_REPEAT}.", index + 1));
+        }
+        for (relative, ch) in line.char_indices() {
+            scanner.step(sql, offset + relative, ch);
+        }
+        offset += line.len();
+    }
+    Ok(())
 }
 
 fn split_sql_batch_ranges(sql: &str, profile: SqlDialectProfile) -> Vec<SqlStatementRange> {
@@ -2088,12 +2103,22 @@ fn split_sql_batch_ranges(sql: &str, profile: SqlDialectProfile) -> Vec<SqlState
         offset = line_end + 1; // +1 for the '\n'
 
         let trimmed = line.trim();
-        let is_batch_separator = profile.supports_go_batch_separator
-            && !scanner.is_masked()
-            && (trimmed.eq_ignore_ascii_case("go")
-                || trimmed.to_ascii_lowercase().starts_with("go ") && trimmed[2..].trim().is_empty());
+        let repeat = profile.supports_go_batch_separator
+            .then(|| go_batch_repeat_count(trimmed))
+            .flatten();
+        let is_batch_separator = repeat.is_some() && !scanner.is_masked();
         if is_batch_separator {
-            push_batch_range(&mut batches, sql, current_start, line_start);
+            let repeat = repeat.unwrap_or(0);
+            if (1..=MAX_SQLSERVER_GO_REPEAT).contains(&repeat) {
+                let before = batches.len();
+                push_batch_range(&mut batches, sql, current_start, line_start);
+                if batches.len() > before && repeat > 1 {
+                    let batch = batches[before].clone();
+                    for _ in 1..repeat {
+                        batches.push(batch.clone());
+                    }
+                }
+            }
             current_start = line_end.min(sql.len());
             if current_start < sql.len() && sql.as_bytes()[current_start] == b'\n' {
                 current_start += 1;
@@ -2110,6 +2135,22 @@ fn split_sql_batch_ranges(sql: &str, profile: SqlDialectProfile) -> Vec<SqlState
 
     push_batch_range(&mut batches, sql, current_start, sql.len());
     batches
+}
+
+fn go_batch_repeat_count(line: &str) -> Option<usize> {
+    let command = line.split_once("--").map_or(line, |(prefix, _)| prefix);
+    let mut parts = command.split_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("go") {
+        return None;
+    }
+    let Some(count) = parts.next() else { return Some(1) };
+    if parts.next().is_some() {
+        return None;
+    }
+    if !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(count.parse::<usize>().unwrap_or(usize::MAX))
 }
 
 fn push_batch_range(ranges: &mut Vec<SqlStatementRange>, sql: &str, start: usize, end: usize) {
@@ -6670,6 +6711,34 @@ END PKG1;"#;
     #[test]
     fn split_batches_go_with_surrounding_whitespace() {
         assert_eq!(super::split_sql_batches("SELECT 1\n  GO  \nSELECT 2"), vec!["SELECT 1", "SELECT 2"]);
+    }
+
+    #[test]
+    fn go_count_repeats_the_previous_batch_exactly() {
+        assert_eq!(
+            super::split_sql_batches("SELECT 1\nGO 3\nSELECT 2"),
+            vec!["SELECT 1", "SELECT 1", "SELECT 1", "SELECT 2"]
+        );
+        assert_eq!(super::split_sql_batches("select 1\ngo 2"), vec!["select 1", "select 1"]);
+        assert_eq!(super::split_sql_batches("SELECT 1\nGO 1\nSELECT 2"), vec!["SELECT 1", "SELECT 2"]);
+        assert_eq!(super::split_sql_batches("SELECT 1\r\nGO 2 -- repeat\r\nSELECT 2\r\nGO -- end"), vec!["SELECT 1", "SELECT 1", "SELECT 2"]);
+    }
+
+    #[test]
+    fn invalid_go_counts_are_rejected_before_execution() {
+        for count in ["0", "10001", "9999999999999999999999"] {
+            let sql = format!("SELECT 1\r\nGO {count} -- invalid\r\nSELECT 2");
+            assert_eq!(super::validate_sqlserver_go_counts(&sql), Err("GO repeat count on line 2 must be between 1 and 10000.".into()));
+        }
+        assert!(super::validate_sqlserver_go_counts("SELECT '\nGO 999999\n';\nGO 2 -- repeat").is_ok());
+        assert!(super::validate_sqlserver_go_counts("/*\nGO 0\n*/\nSELECT 1\nGO 10000").is_ok());
+        assert_eq!(super::split_sql_batches("GO 2\nSELECT 1"), vec!["SELECT 1"]);
+    }
+
+    #[test]
+    fn go_with_a_non_numeric_argument_is_not_a_batch_separator() {
+        assert_eq!(super::split_sql_batches("SELECT 1\nGO foo"), vec!["SELECT 1\nGO foo"]);
+        assert_eq!(super::split_sql_batches("SELECT '\nGO 2\n'"), vec!["SELECT '\nGO 2\n'"]);
     }
 
     #[test]

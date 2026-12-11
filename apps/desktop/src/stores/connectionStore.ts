@@ -10,6 +10,7 @@ import { exactOracleTriggerMetadata, exactOracleTriggerNodeMetadata, oracleTrigg
 import { nativeJobAdminEngine } from "@/lib/database/nativeJobAdmin";
 import type { SqlServerMaintenanceSource } from "@/lib/database/sqlServerMaintenanceSql";
 import { listSqlServerPrincipals, supportsSqlServerSecurity, type SqlServerSecurityKind, type SqlServerSecuritySource } from "@/lib/database/sqlServerSecurity";
+import type { SqlServerLinkedServerSource } from "@/lib/sqlserver/sqlServerLinkedServer";
 import { supportsSchemaIndexManagement } from "@/lib/database/databaseObjectCapabilities";
 import { pagesTablePartitionsWithRootPage, loadsChildTablesOnDemand } from "@/lib/database/databaseFeatureSupport";
 import { notifyComponentUpdatesChanged } from "@/lib/updates/componentUpdateEvents";
@@ -154,7 +155,7 @@ import { buildDatabaseTreeNodes, buildDuckDbConnectionTreeNodes, compareSidebarN
 import { createPagedTreeList, newPagedTreeNodeIds, projectPagedTreeList, revealPagedTreeList, showMorePagedTreeList, type PagedTreeList } from "@/lib/sidebar/pagedTreeList";
 import { createSidebarLabelMatcher, type SidebarSearchMatcherOptions } from "@/lib/sidebar/sidebarSearch";
 import { spannerDisplayDatabase, spannerSchemaDisplayName } from "@/lib/connection/spannerResourcePath";
-import { buildSqlServerDatabaseTreeNodes } from "@/lib/database/sqlServerTree";
+import { buildSqlServerDatabaseTreeNodes, withSqlServerDatabaseSecurity } from "@/lib/database/sqlServerTree";
 import { collapseExpandedTreeNodes, collapseSubtreeDescendants } from "@/lib/sidebar/sidebarTreeCollapse";
 import { buildSidebarIndexedTableNodes, findNodePathByIdentity, nodeMatchesRegexScopeIdentity, type SidebarRegexScopeIdentity } from "@/lib/sidebar/sidebarSearchTree";
 import { createSidebarTableCommentUpdates, patchSidebarTableComments, patchSidebarTableCommentIndex, type SidebarTableCommentUpdate } from "@/lib/sidebar/sidebarTableCommentUpdates";
@@ -215,7 +216,7 @@ import { mergeRedisCommandDocumentation, parseRedisCommandCatalog, parseRedisCom
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useSavedSqlStore } from "@/stores/savedSqlStore";
 import { decorateDatabaseSavedSqlTreeNodes, indexSavedSqlFilesByDatabase, stripDatabaseSavedSqlTreeNodes, supportsDatabaseSavedSqlTree, withDatabaseSavedSqlRoot } from "@/lib/savedSql/savedSqlDatabaseTree";
-import { encodeSqlServerLinkedSchema, parseSqlServerLinkedSchema } from "@/lib/database/sqlServerLinkedServers";
+import { encodeSqlServerLinkedSchema, hasLinkedDirectoryError, isSqlServerLinkedDirectory, parseSqlServerLinkedSchema, sqlServerLinkedDirectoryFailure } from "@/lib/database/sqlServerLinkedServers";
 import { formatMongoIndexKeyPattern, inferMongoCompletionFields, type MongoCompletionField, type MongoCompletionIndex } from "@/lib/mongo/mongoCompletion";
 import type { SoqlCompletionField, SoqlCompletionObject } from "@/lib/soql/soqlCompletion";
 import type { SalesforceCurrentUser } from "@/types/salesforce";
@@ -229,7 +230,7 @@ import { REDIS_SCAN_PAGE_SIZE_DEFAULT } from "@/lib/redis/redisKeyPattern";
 import { limitRedisDatabaseList, normalizeRedisDatabaseAliases, redisDatabaseAlias, redisDatabaseLabel } from "@/lib/redis/redisDatabaseAlias";
 import { normalizeRedisKeyTemplates } from "@/lib/redis/redisKeyTemplates";
 import { appendAgentDriverUpdateHint, connectionUsesSsh, hasAgentDriverUpdate, hasInstalledAgentVersion, type AgentDriverInstallState } from "@/lib/connection/agentDriverInstallHint";
-import { appendConnectionErrorHints, isMysqlMissingPasswordFailure, isSqliteMissingEncryptionPasswordFailure } from "@/lib/connection/connectionErrorHints";
+import { appendConnectionErrorHints, isMysqlMissingPasswordFailure, isMysqlPasswordExpiredFailure, isSqliteMissingEncryptionPasswordFailure } from "@/lib/connection/connectionErrorHints";
 import { connectionNeedsPasswordPrompt, pluginConnectionNeedsPasswordPrompt } from "@/lib/connection/connectionPassword";
 import { isSavedCredential } from "@/lib/security/passwordViewer";
 import { createFrontendPluginRegistry } from "@/lib/plugins/frontendPlugin";
@@ -411,6 +412,10 @@ function sqlServerLinkedRootId(connectionId: string): string {
   return `${connectionId}:__linked_servers`;
 }
 
+function sqlServerServerObjectsRootId(connectionId: string): string {
+  return `${connectionId}:__server_objects`;
+}
+
 function sqlServerLinkedServerId(connectionId: string, server: string): string {
   return `${sqlServerLinkedRootId(connectionId)}:${nodeIdPart(server)}`;
 }
@@ -443,12 +448,29 @@ function sqlServerLinkedRootNode(connectionId: string, database: string): TreeNo
   };
 }
 
-function ensureSqlServerLinkedRootNode(connectionId: string, children: TreeNode[], config?: ConnectionConfig): TreeNode[] {
+function sqlServerServerObjectsNode(connectionId: string, linkedRoot: TreeNode): TreeNode {
+  return {
+    id: sqlServerServerObjectsRootId(connectionId),
+    label: "tree.serverObjects",
+    type: "sqlserver-server-objects",
+    connectionId,
+    database: linkedRoot.database,
+    isExpanded: false,
+    children: [linkedRoot],
+  };
+}
+
+function ensureSqlServerServerObjectsNode(connectionId: string, children: TreeNode[], config?: ConnectionConfig): TreeNode[] {
   if (config?.db_type !== "sqlserver") return children;
-  if (children.some((child) => child.type === "linked-server-root" || child.id === sqlServerLinkedRootId(connectionId))) {
+  if (children.some((child) => child.type === "sqlserver-server-objects" || child.id === sqlServerServerObjectsRootId(connectionId))) {
     return children;
   }
-  return [...children, sqlServerLinkedRootNode(connectionId, sqlServerLinkedRuntimeDatabase(config))];
+  // Trees cached before the Server Objects node existed carry the linked server root
+  // directly under the connection; wrap it instead of adding a second copy.
+  const existingIndex = children.findIndex((child) => child.type === "linked-server-root" || child.id === sqlServerLinkedRootId(connectionId));
+  const linkedRoot = existingIndex >= 0 ? children[existingIndex]! : sqlServerLinkedRootNode(connectionId, sqlServerLinkedRuntimeDatabase(config));
+  const remaining = existingIndex >= 0 ? children.filter((_, index) => index !== existingIndex) : children;
+  return [...remaining, sqlServerServerObjectsNode(connectionId, linkedRoot)];
 }
 
 // Temporary storage for DataGrip import payload (used to read Keychain passwords after import)
@@ -743,6 +765,7 @@ export const useConnectionStore = defineStore("connection", () => {
   const oracleDatapumpSource = ref<{ connectionId: string; database: string; mode: "export" | "import" } | null>(null);
   const sqlServerMaintenanceSource = ref<SqlServerMaintenanceSource | null>(null);
   const sqlServerSecuritySource = ref<SqlServerSecuritySource | null>(null);
+  const sqlServerLinkedServerSource = ref<SqlServerLinkedServerSource | null>(null);
   const mongoImportSource = ref<{
     connectionId: string;
     database: string;
@@ -868,6 +891,7 @@ export const useConnectionStore = defineStore("connection", () => {
   const reusableTreeCacheSavedRevisions = new Map<string, number>();
   const reusableTreeCacheWrites = new Map<string, Promise<void>>();
   const treeNodeLoads = new TreeNodeLoadRegistry();
+  const sqlServerDatabaseLoadTargets = new WeakMap<TreeNodeLoadHandle, () => TreeNode | null>();
   // Indexed hits may exist outside the loaded table page. Their details belong
   // to the current search and must not change the paginated tree or its cache.
   const sidebarSearchDetailTables = reactive(new Map<string, TreeNode>());
@@ -1862,6 +1886,14 @@ export const useConnectionStore = defineStore("connection", () => {
   // Metadata loaders keep this internal: match connection-loss errors before recording generic errors.
   function recordMetadataLoadError(connectionId: string, error: unknown, load?: TreeNodeLoadHandle) {
     if (load && !load.isCurrent()) return;
+    const linkedNode = load && treeNodeLoadTarget(load);
+    if (linkedNode && isSqlServerLinkedDirectory(linkedNode)) {
+      // A linked provider can lose its connection while the local session is healthy.
+      linkedNode.linkedDirectoryStatus = sqlServerLinkedDirectoryFailure(error);
+      loadedTreeNodeChildrenIds.value.delete(linkedNode.id);
+      confirmedEmptyTreeNodeIds.value.delete(linkedNode.id);
+      return;
+    }
     // 搜索驱动的后台加载失败按“搜索跳过该连接”降级：搜索只是投影动作，不能把驱动原始错误
     // （旧版 SQL Server 会附带整段 TLS/加密提示）留在连接节点上。取消/被取代的尝试沿用原有清错处理。
     if (isSidebarSearchLoad(connectionId) && !isCancelledConnectionAttempt(error) && !isSupersededConnectionAttempt(error)) {
@@ -2173,6 +2205,7 @@ export const useConnectionStore = defineStore("connection", () => {
       node.type === "dameng-roles" ||
       node.type === "dameng-job-admin" ||
       node.type === "database-job-admin" ||
+      node.type === "sqlserver-agent" ||
       node.type === "sqlserver-security" ||
       node.type === "group-tablespaces" ||
       node.type === "saved-sql-root"
@@ -2310,7 +2343,7 @@ export const useConnectionStore = defineStore("connection", () => {
    * markers and metadata caches stay valid (forgetting them would also invalidate
    * metadata once per child).
    */
-  function setChildren(parent: TreeNode, children: TreeNode[], options?: { trustEmptyConnectionChildren?: boolean; reprojectingPagedList?: boolean }) {
+  function setChildren(parent: TreeNode, children: TreeNode[], options?: { trustEmptyConnectionChildren?: boolean; reprojectingPagedList?: boolean; completeLinkedDirectory?: boolean }) {
     // Merge real database siblings before reapplying folders, preserving loaded subtrees.
     if (isDatabaseVGroupContainer(parent)) {
       if (parent.children) parent.children = stripTableVGroupsFromChildren(parent.children);
@@ -2369,7 +2402,7 @@ export const useConnectionStore = defineStore("connection", () => {
           const old = oldMap.get(child.id);
           // Virtual group containers are rebuilt from the layout on every projection;
           // stale copies must never override the freshly computed arrangement.
-          if (child.type === "table-vgroup") return child;
+          if (child.type === "table-vgroup" || child.type === "sqlserver-agent") return child;
           // Security owns its live lists independently of database metadata normalization.
           if (child.type === "sqlserver-security" && old?.type === child.type) return old;
           if (old?.isLoading) {
@@ -2385,6 +2418,7 @@ export const useConnectionStore = defineStore("connection", () => {
             return old;
           }
           if (old?.isExpanded) {
+            if (old.linkedDirectoryStatus) child.linkedDirectoryStatus = old.linkedDirectoryStatus;
             return { ...child, isExpanded: true, children: old.children, objectCount: child.objectCount ?? old.objectCount };
           }
           if (old && objectTypesForGroupNode(old.type)) {
@@ -2427,6 +2461,10 @@ export const useConnectionStore = defineStore("connection", () => {
     if (isDatabaseVGroupContainer(parent) && parent.connectionId) {
       const scope: TableVGroupScope = { connectionId: parent.connectionId, catalog: parent.type === "doris-catalog" ? parent.catalog : undefined, objectType: "databases" };
       children = applyTableVGroupsToChildren(children, tableVGroupLayouts.value[tableVGroupScopeKey(scope)!], scope);
+    }
+    if (options?.completeLinkedDirectory !== undefined && isSqlServerLinkedDirectory(parent)) {
+      if (options.completeLinkedDirectory && !children.length) parent.linkedDirectoryStatus = { kind: "empty" };
+      else delete parent.linkedDirectoryStatus;
     }
     parent.children = markRawLeafTreeNodes(children);
     loadedTreeNodeChildrenIds.value.add(parent.id);
@@ -2630,6 +2668,22 @@ export const useConnectionStore = defineStore("connection", () => {
     });
   }
 
+  function buildSqlServerAgentNode(connectionId: string, existingConnectionNode?: TreeNode): TreeNode | undefined {
+    if (getConfig(connectionId)?.db_type !== "sqlserver") return;
+    const id = connectionId + ":__sqlserver_agent";
+    return {
+      id,
+      type: "sqlserver-agent",
+      label: "tree.sqlServerAgent",
+      connectionId,
+      isExpanded: existingConnectionNode?.children?.find((child) => child.id === id)?.isExpanded ?? false,
+      children: [
+        { id: id + ":jobs", type: "sqlserver-agent-jobs", label: "tree.sqlServerAgentJobs", connectionId },
+        { id: id + ":activity", type: "sqlserver-agent-activity", label: "tree.sqlServerAgentActivity", connectionId },
+      ],
+    };
+  }
+
   function buildSqlServerSecurityNode(connectionId: string, existingConnectionNode?: TreeNode): TreeNode | undefined {
     if (!supportsSqlServerSecurity(getConfig(connectionId))) return;
     const existing = existingConnectionNode?.children?.find((child) => child.type === "sqlserver-security");
@@ -2667,6 +2721,7 @@ export const useConnectionStore = defineStore("connection", () => {
       damengJobAdminNode,
       xuguTablespacesNode,
       buildSqlServerSecurityNode(connectionId, existingConnectionNode),
+      buildSqlServerAgentNode(connectionId, existingConnectionNode),
     ].filter(Boolean) as TreeNode[];
   }
 
@@ -2707,7 +2762,8 @@ export const useConnectionStore = defineStore("connection", () => {
 
   function supportedSidebarObjectTypes(config?: ConnectionConfig, database?: string): DatabaseObjectTreeKind[] {
     const dbType = effectiveDatabaseTypeForConnection(config);
-    return sidebarObjectKindsForDatabase(dbType, databaseCompatibilityMode(config?.id, database));
+    const productVersion = config?.db_type === "sqlserver" ? config.database_info?.productVersion : undefined;
+    return sidebarObjectKindsForDatabase(dbType, databaseCompatibilityMode(config?.id, database), productVersion);
   }
 
   function sidebarObjectTypesForScope(config: ConnectionConfig | undefined, database: string | undefined, schema?: string): DatabaseObjectTreeKind[] {
@@ -2730,6 +2786,7 @@ export const useConnectionStore = defineStore("connection", () => {
     if (packageTreeDbType && (packageTreeMode === "A" || packageTreeMode === "O" || packageTreeMode === "ORA" || packageTreeMode === "ORACLE")) {
       scopedVersion = `${scopedVersion}-a-packages-v1`;
     }
+    if (config?.db_type === "sqlserver") scopedVersion += `-sqlserver-catalog-${supportedSidebarObjectTypes(config, database).length}`;
     if (oracleTriggerReadOptions(effectiveDatabaseTypeForConnection(config))) scopedVersion += "-oracle-trigger-exact-v1";
     return ownerAwareMetadataCacheVersion(config, scopedVersion, schema);
   }
@@ -3963,10 +4020,10 @@ export const useConnectionStore = defineStore("connection", () => {
     }
   }
 
-  function refreshStaleTreeNode(node: TreeNode) {
+  function refreshStaleTreeNode(node: TreeNode, findLive = treeNodeInSidebarTree) {
     const searchFilter = sidebarSearchQuery.value || "";
     if (searchFilter) return;
-    const liveNode = treeNodeInSidebarTree(node);
+    const liveNode = findLive(node);
     if (!liveNode) return;
     if (staleTreeRefreshIds.has(liveNode.id)) return;
     staleTreeRefreshIds.add(liveNode.id);
@@ -4003,7 +4060,12 @@ export const useConnectionStore = defineStore("connection", () => {
     return stripped ?? nodes;
   }
 
-  async function loadPersistedTreeChildren(node: TreeNode, cacheKey: string, load: TreeNodeLoadHandle, options?: { freshOnly?: boolean; isCurrent?: () => boolean; acceptChildren?: (children: TreeNode[]) => boolean }): Promise<PersistedTreeChildrenLoadResult> {
+  async function loadPersistedTreeChildren(
+    node: TreeNode,
+    cacheKey: string,
+    load: TreeNodeLoadHandle,
+    options?: { freshOnly?: boolean; isCurrent?: () => boolean; acceptChildren?: (children: TreeNode[]) => boolean; restoreChildren?: (children: TreeNode[]) => TreeNode[] },
+  ): Promise<PersistedTreeChildrenLoadResult> {
     const trace = createMetadataLoadTrace({
       kind: "persisted-tree-cache",
       connectionId: node.connectionId,
@@ -4020,7 +4082,7 @@ export const useConnectionStore = defineStore("connection", () => {
     }
     const config = node.connectionId ? getConfig(node.connectionId) : undefined;
     const cachedChildren = normalizeCataloglessDatabaseNodes(stripTreeNodeExpansionState(expandCachedObjectBrowserNodes(decoded.children)));
-    const childrenWithLinkedServers = node.type === "connection" && node.connectionId ? ensureSqlServerLinkedRootNode(node.connectionId, cachedChildren, config) : cachedChildren;
+    const childrenWithLinkedServers = node.type === "connection" && node.connectionId ? ensureSqlServerServerObjectsNode(node.connectionId, cachedChildren, config) : cachedChildren;
     if (node.type === "connection" && !hasConnectionMetadataChildren(childrenWithLinkedServers)) {
       logMetadataLoadTrace(metadataTraceLogger, trace, "cache-miss", { cacheStatus: "miss", resultCount: 0 });
       return { hit: false, isStale: false };
@@ -4032,7 +4094,8 @@ export const useConnectionStore = defineStore("connection", () => {
       logMetadataLoadTrace(metadataTraceLogger, trace, "cache-miss", { cacheStatus: "miss" });
       return { hit: false, isStale: false };
     }
-    const normalizedChildren = sortSidebarTreeChildrenForParent(targetNode, childrenWithLinkedServers, config?.db_type);
+    const restoredChildren = options?.restoreChildren?.(childrenWithLinkedServers) ?? childrenWithLinkedServers;
+    const normalizedChildren = sortSidebarTreeChildrenForParent(targetNode, restoredChildren, config?.db_type);
     setChildren(targetNode, targetNode.type === "connection" && targetNode.connectionId ? withSavedSqlRoot(targetNode.connectionId, normalizedChildren, targetNode) : normalizedChildren);
     targetNode.isExpanded = true;
     logMetadataLoadTrace(metadataTraceLogger, trace, "cache-hit", {
@@ -4762,6 +4825,7 @@ export const useConnectionStore = defineStore("connection", () => {
   }
 
   function isTreeNodeLoadedChildrenUsable(node: TreeNode): boolean {
+    if (node.linkedDirectoryStatus) return node.linkedDirectoryStatus.kind === "empty";
     const sidebarObjectDisplay = useSettingsStore().editorSettings.sidebarObjectDisplay;
     if (!treeNodeLoadedChildrenContentPresent(node, sidebarObjectDisplay)) return false;
     if (simpleModeEmptyShellNeedsConfirmedLoad(node, sidebarObjectDisplay) && !confirmedEmptyTreeNodeIds.value.has(node.id)) {
@@ -4952,6 +5016,8 @@ export const useConnectionStore = defineStore("connection", () => {
   }
 
   function treeNodeForLoad(load: TreeNodeLoadHandle): TreeNode | null {
+    const findDatabase = sqlServerDatabaseLoadTargets.get(load);
+    if (findDatabase) return findDatabase();
     const searchNode = sidebarSearchDetailLoads.get(load);
     if (searchNode) return findSidebarSearchDetailNode(searchNode) === searchNode ? searchNode : null;
     return findNode(treeNodes.value, load.nodeId);
@@ -6125,18 +6191,51 @@ export const useConnectionStore = defineStore("connection", () => {
     return connectionConfigFingerprint(nextConnections[index]!);
   }
 
-  async function connectDbWithPasswordRetry(config: ConnectionConfig, localAttempt: number): Promise<{ config: ConnectionConfig; id: string; rememberPassword: boolean }> {
+  async function retryConnectAfterExpiredPassword(config: ConnectionConfig, localAttempt: number, error: unknown, defaultRememberPassword: boolean): Promise<{ config: ConnectionConfig; id: string; rememberPassword: boolean; overrideRememberPassword: boolean }> {
+    const message = connectionErrorMessage(error);
+    if (!isMysqlPasswordExpiredFailure(config, message)) throw error;
+    const { useExpiredPasswordPromptStore } = await import("@/stores/expiredPasswordPromptStore");
+    const prompted = await useExpiredPasswordPromptStore().requestPasswordReset({
+      connectionId: config.id,
+      connectionName: config.name,
+      username: config.username || undefined,
+      defaultUpdateSavedPassword: config.save_password !== false || defaultRememberPassword,
+      onSubmit: (newPassword) => api.changeExpiredPassword(config, newPassword),
+    });
+    if (!prompted) throw error;
+    const updatedConfig = { ...config, password: prompted.newPassword };
+    ensureLocalConnectionAttemptActive(updatedConfig.id, localAttempt);
+    const id = await withConnectionAttemptTimeout(api.connectDb(updatedConfig, localAttempt), updatedConfig);
+    return {
+      config: updatedConfig,
+      id,
+      rememberPassword: prompted.updateSavedPassword,
+      overrideRememberPassword: true,
+    };
+  }
+
+  async function connectDbWithPasswordRetry(config: ConnectionConfig, localAttempt: number, defaultRememberPassword = false): Promise<{ config: ConnectionConfig; id: string; rememberPassword: boolean; overrideRememberPassword?: boolean }> {
     try {
       const id = await withConnectionAttemptTimeout(api.connectDb(config, localAttempt), config);
       return { config, id, rememberPassword: false };
     } catch (error) {
       const message = connectionErrorMessage(error);
+      if (isMysqlPasswordExpiredFailure(config, message)) {
+        return retryConnectAfterExpiredPassword(config, localAttempt, error, defaultRememberPassword);
+      }
       if (!isMysqlMissingPasswordFailure(config, message) && !isSqliteMissingEncryptionPasswordFailure(config, message)) throw error;
       const prompted = await ensureConnectionPassword(config, true);
       config = prompted.config;
       ensureLocalConnectionAttemptActive(config.id, localAttempt);
-      const id = await withConnectionAttemptTimeout(api.connectDb(config, localAttempt), config);
-      return { config, id, rememberPassword: prompted.rememberPassword };
+      try {
+        const id = await withConnectionAttemptTimeout(api.connectDb(config, localAttempt), config);
+        return { config, id, rememberPassword: prompted.rememberPassword };
+      } catch (retryError) {
+        if (isMysqlPasswordExpiredFailure(config, connectionErrorMessage(retryError))) {
+          return retryConnectAfterExpiredPassword(config, localAttempt, retryError, defaultRememberPassword || prompted.rememberPassword);
+        }
+        throw retryError;
+      }
     }
   }
 
@@ -6167,15 +6266,15 @@ export const useConnectionStore = defineStore("connection", () => {
         await ensureSqlServerLegacyCompatibilityComponentInstalled(config);
       }
       ensureLocalConnectionAttemptActive(config.id, localAttempt);
-      const connection = await connectDbWithPasswordRetry(config, localAttempt);
+      const connection = await connectDbWithPasswordRetry(config, localAttempt, rememberPassword);
       config = connection.config;
-      rememberPassword ||= connection.rememberPassword;
+      rememberPassword = connection.overrideRememberPassword ? connection.rememberPassword : rememberPassword || connection.rememberPassword;
       const id = connection.id;
       const isCurrentMetadata = () => isCurrentConnectionStateRevision(config.id, metadataRevision) && (isCurrentLocalConnectionAttempt(config.id, localAttempt) || (successfulLocalConnectionAttempts.get(config.id) === localAttempt && connectedIds.value.has(id)));
       await ensureLocalConnectionAttemptActiveAfterConnectResult(config.id, localAttempt, id);
       await syncMongoLegacyDriverFallback(id, config);
       await ensureLocalConnectionAttemptActiveAfterConnectResult(config.id, localAttempt, id);
-      const refreshMetadataBeforeReady = config.db_type === "kingbase" || (config.db_type === "gaussdb" && gaussdbConnectionMode(config) === "dws");
+      const refreshMetadataBeforeReady = config.db_type === "sqlserver" || config.db_type === "kingbase" || (config.db_type === "gaussdb" && gaussdbConnectionMode(config) === "dws");
       if (config.db_type !== "plugin" && refreshMetadataBeforeReady) {
         // Kingbase parsing needs the live mode; DWS needs the current product version.
         // Metadata remains optional: refreshConnectedDatabaseInfo swallows failures.
@@ -6711,15 +6810,15 @@ export const useConnectionStore = defineStore("connection", () => {
         await ensureSqlServerLegacyCompatibilityComponentInstalled(config);
       }
       ensureLocalConnectionAttemptActive(connectionId, localAttempt);
-      const connection = await connectDbWithPasswordRetry(config, localAttempt);
+      const connection = await connectDbWithPasswordRetry(config, localAttempt, rememberPassword);
       config = connection.config;
-      rememberPassword ||= connection.rememberPassword;
+      rememberPassword = connection.overrideRememberPassword ? connection.rememberPassword : rememberPassword || connection.rememberPassword;
       const id = connection.id;
       const isCurrentMetadata = () => isCurrentConnectionStateRevision(connectionId, metadataRevision) && (isCurrentLocalConnectionAttempt(connectionId, localAttempt) || (successfulLocalConnectionAttempts.get(connectionId) === localAttempt && connectedIds.value.has(connectionId)));
       await ensureLocalConnectionAttemptActiveAfterConnectResult(connectionId, localAttempt, id);
       await syncMongoLegacyDriverFallback(connectionId, config);
       await ensureLocalConnectionAttemptActiveAfterConnectResult(connectionId, localAttempt, id);
-      const refreshMetadataBeforeReady = config.db_type === "kingbase" || (config.db_type === "gaussdb" && gaussdbConnectionMode(config) === "dws");
+      const refreshMetadataBeforeReady = config.db_type === "sqlserver" || config.db_type === "kingbase" || (config.db_type === "gaussdb" && gaussdbConnectionMode(config) === "dws");
       if (config.db_type !== "plugin" && refreshMetadataBeforeReady) {
         // Refresh mode/version before reconnect completion, never infer mode from version.
         await refreshConnectedDatabaseInfo(connectionId, config, expectedConfigFingerprint, isCurrentMetadata);
@@ -7185,23 +7284,8 @@ export const useConnectionStore = defineStore("connection", () => {
               // sidebar search.
               const databaseNodes = pageTreeChildren(node, allDatabaseNodes);
               if (config?.db_type === "sqlserver") {
-                const linkedServers = await withMetadataLoadTimeout(connectionId, api.listSqlServerLinkedServers(connectionId), "linked servers").catch(() => []);
-                const linkedDatabase = sqlServerLinkedRuntimeDatabase(config);
-                databaseNodes.push({
-                  ...sqlServerLinkedRootNode(connectionId, linkedDatabase),
-                  children: linkedServers.map((server) => ({
-                    id: sqlServerLinkedServerId(connectionId, server.name),
-                    label: server.name,
-                    type: "linked-server",
-                    connectionId,
-                    database: linkedDatabase,
-                    linkedServer: server.name,
-                    comment: [server.product, server.provider, server.data_source].filter(Boolean).join(" / ") || null,
-                    isExpanded: false,
-                    children: [],
-                  })),
-                });
-                if (linkedServers.length > 0) loadedTreeNodeChildrenIds.value.add(sqlServerLinkedRootId(connectionId));
+                const linkedRoot = sqlServerLinkedRootNode(connectionId, sqlServerLinkedRuntimeDatabase(config));
+                databaseNodes.push(sqlServerServerObjectsNode(connectionId, linkedRoot));
               }
               const children = withSavedSqlRoot(connectionId, databaseNodes, node);
               if (isSidebarSearchQueryChanged(options)) return;
@@ -7216,6 +7300,11 @@ export const useConnectionStore = defineStore("connection", () => {
                 databases.map((database) => database.name),
               );
               setChildren(targetNode, children, { trustEmptyConnectionChildren: databases.length > 0 && visibleNames.length === 0 });
+              if (config?.db_type === "sqlserver") {
+                // Publish local databases first. A provider error only belongs to the linked root.
+                await loadSqlServerLinkedServers(connectionId, { force: true }, false);
+                if (!treeNodeLoadTarget(load)) return;
+              }
               await savePersistedConnectionTreeChildren(cacheKey, targetNode.children || children);
               await expandCatalogLessJdbcDefaultDatabase(treeNodeLoadTarget(load), config);
             }
@@ -7939,7 +8028,9 @@ export const useConnectionStore = defineStore("connection", () => {
 
   async function loadSqlServerDatabaseObjects(connectionId: string, database: string, options?: LoadTreeOptions) {
     const nodeId = `${connectionId}:${database}`;
-    const node = findNode(treeNodes.value, nodeId);
+    // [a:b] can share its legacy node ID with schema [b] in database [a].
+    const findDatabase = () => findNode(treeNodes.value, nodeId, (child) => child.type === "database" && child.connectionId === connectionId && child.database === database);
+    const node = findDatabase();
     if (!node) return;
     if (options?.force) {
       // SQL Server schema sets load through this loader instead of loadSchemas;
@@ -7948,19 +8039,31 @@ export const useConnectionStore = defineStore("connection", () => {
       // invalidateCompletionCache drops the schema picker cache with them.
       invalidateCompletionCache(connectionId, database);
     }
+    const connectionRevision = connectionStateRevision(connectionId);
     let load = beginTreeNodeLoad(node);
+    sqlServerDatabaseLoadTargets.set(load, findDatabase);
     try {
       await ensureConnected(connectionId);
-      load = reclaimTreeNodeLoad(load, node);
-      if (useCachedChildren(node, options, load)) return;
+      if (!load.isCurrent() && isCurrentConnectionStateRevision(connectionId, connectionRevision)) return;
+      load = load.reclaim(findDatabase() ?? node);
+      sqlServerDatabaseLoadTargets.set(load, findDatabase);
+      const liveNode = treeNodeLoadTarget(load);
+      if (!liveNode) return;
+      const restoreChildren = (children: TreeNode[]) => withSqlServerDatabaseSecurity(connectionId, database, children);
+      if (useCachedChildren(liveNode, options, load)) {
+        // Keep loaded schema instances and their descendant load markers on a memory hit.
+        liveNode.children = restoreChildren(liveNode.children ?? []);
+        return;
+      }
       const simpleObjectDisplay = useSettingsStore().editorSettings.sidebarObjectDisplay === "simple";
       const config = getConfig(connectionId);
       const showSystemSchemas = config?.show_system_schemas === true;
       const cacheKey = schemaCacheKey(connectionId, database, simpleObjectDisplay ? "sqlserver-schemas-simple-v4" : "sqlserver-schemas-grouped-v4", showSystemSchemas ? "show-system" : "hide-system");
       if (!options?.force) {
-        const cached = await loadPersistedTreeChildren(node, cacheKey, load);
+        const cached = await loadPersistedTreeChildren(liveNode, cacheKey, load, { restoreChildren });
+        if (!treeNodeLoadTarget(load)) return;
         if (cached.hit) {
-          if (cached.isStale) refreshStaleTreeNode(node);
+          if (cached.isStale) refreshStaleTreeNode(liveNode, findDatabase);
           return;
         }
       }
@@ -8045,13 +8148,15 @@ export const useConnectionStore = defineStore("connection", () => {
     }
   }
 
-  async function loadSqlServerLinkedServers(connectionId: string, options?: LoadTreeOptions) {
+  async function loadSqlServerLinkedServers(connectionId: string, options?: LoadTreeOptions, expand = true) {
     const node = findNode(treeNodes.value, sqlServerLinkedRootId(connectionId));
     if (!node) return;
     let load = beginTreeNodeLoad(node);
     try {
-      await ensureConnected(connectionId);
-      load = reclaimTreeNodeLoad(load, node);
+      if (expand) {
+        await ensureConnected(connectionId);
+        load = reclaimTreeNodeLoad(load, node);
+      }
       if (useCachedChildren(node, options, load)) return;
       const config = getConfig(connectionId);
       const database = sqlServerLinkedRuntimeDatabase(config);
@@ -8071,11 +8176,12 @@ export const useConnectionStore = defineStore("connection", () => {
           isExpanded: false,
           children: [],
         })),
+        { completeLinkedDirectory: true },
       );
-      targetNode.isExpanded = true;
+      if (expand) targetNode.isExpanded = true;
     } catch (e) {
       recordMetadataLoadError(connectionId, e, load);
-      throw e;
+      if (expand) throw e;
     } finally {
       finishTreeNodeLoad(load);
     }
@@ -8109,6 +8215,7 @@ export const useConnectionStore = defineStore("connection", () => {
             isExpanded: false,
             children: [],
           })),
+        { completeLinkedDirectory: true },
       );
       targetNode.isExpanded = true;
     } catch (e) {
@@ -8154,6 +8261,7 @@ export const useConnectionStore = defineStore("connection", () => {
               children: [],
             };
           }),
+        { completeLinkedDirectory: true },
       );
       targetNode.isExpanded = true;
     } catch (e) {
@@ -8314,6 +8422,7 @@ export const useConnectionStore = defineStore("connection", () => {
   }
 
   async function loadTables(connectionId: string, database: string, schema?: string, options?: LoadTreeOptions) {
+    if (!options?.force && parseSqlServerLinkedSchema(schema) && hasLinkedDirectoryError(findNode(treeNodes.value, `${connectionId}:${database}:${schema}`))) options = { ...options, force: true };
     const configForScope = getConfig(connectionId);
     const simpleObjectDisplayForScope = useSettingsStore().editorSettings.sidebarObjectDisplay === "simple";
     const objectTypesForScope = simpleObjectDisplayForScope ? sidebarObjectTypesForScope(configForScope, database, schema) : undefined;
@@ -8457,7 +8566,7 @@ export const useConnectionStore = defineStore("connection", () => {
           if (!targetNode) return;
           if (nextObjectCount !== undefined) targetNode.objectCount = nextObjectCount;
           if (isPostgresTreeParent(targetNode) && options?.force) replaceLoadedPartitionGroups(targetNode, children);
-          setChildren(targetNode, children);
+          setChildren(targetNode, children, { completeLinkedDirectory: !searchFilter && !tableNameFilter });
           if (!searchFilter && !isSidebarTableSearch && !tableNameFilter) {
             await savePersistedTreeChildren(cacheKey, children, targetNode);
             // grouped 显示下这里加载的是分组占位节点；xugu 协议命名空间的空列表也不代表表被删。
@@ -8647,7 +8756,7 @@ export const useConnectionStore = defineStore("connection", () => {
           }
           targetNode.objectCount = nextObjectCount;
           if (isReusableTreeParent(targetNode) && options?.force) replaceLoadedPartitionGroups(targetNode, children);
-          setChildren(targetNode, children);
+          setChildren(targetNode, children, { completeLinkedDirectory: !searchFilter && !tableNameFilter });
           if (searchFilter) filteredObjectGroupChildrenIds.add(targetNode.id);
           else forgetFilteredObjectGroupChildren(targetNode.id);
           options?.onChildrenApplied?.(targetNode);
@@ -9864,7 +9973,7 @@ export const useConnectionStore = defineStore("connection", () => {
       await loadVectorCollections(node.connectionId, node.database);
     } else if (node.type === "mongo-collection" && node.connectionId && node.database) {
       await loadTableGroups(node.connectionId, node.database, node.label, node.schema, node.id);
-    } else if (node.type === "mongo-gridfs") {
+    } else if (node.type === "mongo-gridfs" || node.type === "sqlserver-database-security") {
       node.isExpanded = true;
     } else if (node.type === "doris-catalog" && node.connectionId) {
       await loadDorisCatalogDatabases(node, options);
@@ -9886,6 +9995,14 @@ export const useConnectionStore = defineStore("connection", () => {
       }
     } else if (node.type === "schema" && node.connectionId && hasTreeNodeDatabaseContext(node) && schemaNodeHasLoadableName(effectiveDatabaseTypeForConnection(getConfig(node.connectionId)), node.schema)) {
       await loadTables(node.connectionId, node.database, node.schema, options);
+    } else if (node.type === "sqlserver-server-objects" && node.connectionId) {
+      const folder = treeNodeInSidebarTree(node);
+      if (!folder) return;
+      if (!folder.children?.some((child) => child.type === "linked-server-root")) {
+        setChildren(folder, [sqlServerLinkedRootNode(node.connectionId, sqlServerLinkedRuntimeDatabase(getConfig(node.connectionId)))]);
+        await loadSqlServerLinkedServers(node.connectionId, { force: true }, false);
+      }
+      folder.isExpanded = true;
     } else if (node.type === "linked-server-root" && node.connectionId) {
       await loadSqlServerLinkedServers(node.connectionId, options);
     } else if (node.type === "linked-server" && node.connectionId) {
@@ -9936,7 +10053,19 @@ export const useConnectionStore = defineStore("connection", () => {
       if (!isCurrent()) return;
       // Security keeps its live expansion state instead of replaying an older snapshot.
       if (child.type === "sqlserver-security" || !expandedIds.has(child.id)) continue;
-      await loadTreeNodeChildren(child, options);
+      if (child.type === "linked-server-root") {
+        // Its parent already read the directory in this refresh.
+        child.isExpanded = true;
+        if (hasLinkedDirectoryError(child)) continue;
+      } else {
+        try {
+          await loadTreeNodeChildren(child, options);
+        } catch (error) {
+          // A failed remote directory must not roll back the local database list.
+          if (hasLinkedDirectoryError(child)) continue;
+          throw error;
+        }
+      }
       if (!isCurrent()) return;
       await restoreExpandedChildren(child, expandedIds, options, isCurrent);
     }
@@ -10076,6 +10205,8 @@ export const useConnectionStore = defineStore("connection", () => {
     if (options?.sidebarSearch) {
       return withSidebarSearchLoad(node.connectionId, () => refreshTreeNode(node, { ...options, sidebarSearch: false }));
     }
+    // Database shortcuts have no catalog children to invalidate or reload.
+    if (node.type === "sqlserver-database-security" || node.type === "sqlserver-database-users" || node.type === "sqlserver-database-roles") return;
     const securityKind = sqlServerSecurityGroupKind(node.type);
     if (node.connectionId && (securityKind || node.type === "sqlserver-security")) {
       if (securityKind) await refreshSqlServerSecurityPrincipals(node.connectionId, securityKind);
@@ -10175,8 +10306,9 @@ export const useConnectionStore = defineStore("connection", () => {
           target.objectCount = previousObjectCount;
           target.isExpanded = previousExpanded;
           clearLoadedChildrenCache(target.id, { deletePersisted: false });
-          for (const id of previousLoadedIds) loadedTreeNodeChildrenIds.value.add(id);
-          for (const id of previousConfirmedEmptyIds) confirmedEmptyTreeNodeIds.value.add(id);
+          const failedDirectoryId = hasLinkedDirectoryError(target) ? target.id : undefined;
+          for (const id of previousLoadedIds) if (id !== failedDirectoryId) loadedTreeNodeChildrenIds.value.add(id);
+          for (const id of previousConfirmedEmptyIds) if (id !== failedDirectoryId) confirmedEmptyTreeNodeIds.value.add(id);
         }
       }
       throw error;
@@ -13476,6 +13608,7 @@ export const useConnectionStore = defineStore("connection", () => {
     oracleDatapumpSource,
     sqlServerMaintenanceSource,
     sqlServerSecuritySource,
+    sqlServerLinkedServerSource,
     mongoImportSource,
     mongoImportCompleted,
     tableDataGenerateSource,

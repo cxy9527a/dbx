@@ -11,7 +11,22 @@ const preserveMatchedSubtreeTypes = new Set(["connection", "database", "schema",
 // so their children stay searchable
 // and the group only survives through a child hit. saved-sql-root is exempt:
 // its saved queries are real searchable files rather than a shortcut.
-export const hiddenSearchNodeTypes = new Set<TreeNodeType>(["user-admin", "xugu-user-admin", "dameng-users", "dameng-roles", "dameng-job-admin", "database-job-admin", "group-tablespaces", "oracle-db-links", "sqlserver-security", "sqlserver-logins", "sqlserver-roles"]);
+export const hiddenSearchNodeTypes = new Set<TreeNodeType>([
+  "user-admin",
+  "xugu-user-admin",
+  "dameng-users",
+  "dameng-roles",
+  "dameng-job-admin",
+  "database-job-admin",
+  "group-tablespaces",
+  "oracle-db-links",
+  "sqlserver-security",
+  "sqlserver-logins",
+  "sqlserver-roles",
+  "sqlserver-database-security",
+  "sqlserver-database-users",
+  "sqlserver-database-roles",
+]);
 
 function bestMatch(matchLabel: SidebarLabelMatcher, label: string, comment?: string | null, aliases?: readonly string[]) {
   let best = matchLabel(label);

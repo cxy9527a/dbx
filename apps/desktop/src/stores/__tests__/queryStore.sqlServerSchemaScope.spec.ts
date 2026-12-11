@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   closeClientConnectionSession: vi.fn(),
   closeQuerySession: vi.fn(),
   ensureConnected: vi.fn(),
+  executeInManualTransaction: vi.fn(),
   executeMulti: vi.fn(),
   executeMultiWithProgress: vi.fn(),
   executeQuery: vi.fn(),
@@ -23,6 +24,7 @@ vi.mock("@/lib/backend/api", () => ({
   cancelQuery: mocks.cancelQuery,
   closeClientConnectionSession: mocks.closeClientConnectionSession,
   closeQuerySession: mocks.closeQuerySession,
+  executeInManualTransaction: mocks.executeInManualTransaction,
   executeMulti: mocks.executeMulti,
   executeMultiWithProgress: mocks.executeMultiWithProgress,
   executeQuery: mocks.executeQuery,
@@ -100,6 +102,63 @@ describe("SQL Server 页签 Schema 的显式作用域", () => {
       });
       return results;
     });
+  });
+
+  it.each([false, true])("dispatches statistics once on the original tab session (manual %s)", async (manual) => {
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const store = useQueryStore();
+    const sql = "INSERT INTO #seen VALUES (1);\nGO\nSELECT n FROM #seen";
+    const id = store.createTab("sql-1", "app", "Stats", "query", undefined, sql);
+    const tab = store.tabs.find((item) => item.id === id)!;
+    const results = [{ columns: ["n"], rows: [[1]], affected_rows: 0, execution_time_ms: 1, messages: [{ severity: "INFO", message: "logical reads 2" }] }];
+    mocks.executeMulti.mockResolvedValue(results);
+    mocks.executeInManualTransaction.mockResolvedValue(results);
+    if (manual) {
+      tab.autoCommit = false;
+      tab.txnSessionId = "sqlserver-txn-existing";
+    }
+    store.updateTabUiState(id, { sqlServerStatistics: true });
+    expect(await store.executeCurrentSql(sql, { tabId: id })).toBe(true);
+    expect(mocks.prepareQueryPaginationExecutionPlan).not.toHaveBeenCalled();
+    expect(tab.sql).toBe(sql);
+    expect(tab.result).toMatchObject({ columns: ["n"], rows: [[1]], messages: results[0]!.messages });
+    if (manual) {
+      expect(mocks.executeMulti).not.toHaveBeenCalled();
+      expect(mocks.executeInManualTransaction).toHaveBeenCalledTimes(1);
+      const args = mocks.executeInManualTransaction.mock.calls[0]!;
+      expect(args.slice(0, 3)).toEqual(["sqlserver-txn-existing", sql, "app"]);
+      expect(args[14]).toBe(true);
+      expect(tab.txnSessionId).toBe("sqlserver-txn-existing");
+    } else {
+      expect(mocks.executeInManualTransaction).not.toHaveBeenCalled();
+      expect(mocks.executeMulti).toHaveBeenCalledTimes(1);
+      const args = mocks.executeMulti.mock.calls[0]!;
+      expect(args[2]).toBe(sql);
+      expect(args[5]).toMatchObject({ clientSessionId: id, executionMode: "sql_server_statistics" });
+    }
+    const other = store.createTab("sql-1", "app", "Other", "query");
+    await store.executeCurrentSql("SELECT 2", { tabId: other });
+    expect(mocks.executeMulti.mock.calls.at(-1)![5]).not.toHaveProperty("executionMode");
+  });
+
+  it("drops a late statistics result after cancellation", async () => {
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const store = useQueryStore();
+    const id = store.createTab("sql-1", "app", "Stats", "query");
+    store.updateTabUiState(id, { sqlServerStatistics: true });
+    let finish!: (value: unknown[]) => void;
+    mocks.executeMulti.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const pending = store.executeCurrentSql("SELECT 123", { tabId: id });
+    await vi.waitFor(() => expect(mocks.executeMulti).toHaveBeenCalledTimes(1));
+    await store.cancelTabExecution(id);
+    finish([{ columns: ["late"], rows: [[123]], messages: [{ severity: "INFO", message: "stale statistics" }], affected_rows: 0, execution_time_ms: 1 }]);
+    expect(await pending).toBe(false);
+    expect(store.tabs.find((tab) => tab.id === id)?.result?.columns).not.toEqual(["late"]);
   });
 
   it("隐式 Schema（连接默认/恢复的页签/保存的 SQL）不参与 SQL Server 改写", async () => {

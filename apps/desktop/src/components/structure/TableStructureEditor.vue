@@ -163,6 +163,10 @@ import { getPostgresDataTypeHelp, gaussdbMTypeDisplayName } from "@/lib/table/po
 import { getSqliteDataTypeHelp } from "@/lib/table/sqliteDataTypeHelp";
 import { getTableMetadataCapabilities, firstStructureMetadataTab, isStructureMetadataTabSupported } from "@/lib/table/tableMetadataCapabilities";
 import { constraintsForConstraintsTab } from "@/lib/table/constraintPresentation";
+import { parseSqlServerLinkedSchema } from "@/lib/database/sqlServerLinkedServers";
+import { sqlServerUsesLegacyCompatibility } from "@/lib/connection/sqlServerLegacyCompatibility";
+import { readSqlServerConstraintCatalog, sqlServerConstraintCatalogSql, sqlServerCreateTargetSql, stageSqlServerConstraint, type SqlServerConstraintDraft, type SqlServerConstraintForm } from "@/lib/table/sqlServerConstraints";
+import type { SqlServerConstraintDefinition } from "@/lib/table/tableStructureEditorSql";
 import { PARTITION_TREE_INDENT_PX, flattenPgPartitionNodes, pgPartitionBoundText, pgPartitionKindLabelKey, pgPartitionNodeBoundText, pgPartitionRowHint, splitPgPartitionBoundValues, visiblePgPartitionRows, type PgPartitionTreeRow } from "@/lib/table/pgPartitionPresentation";
 import { formatBytes } from "@/lib/database/serverMetrics";
 import { hasTableStructureRefreshWork, unloadedTableStructureRefreshScope, visibleTableStructureRefreshScope, type TableStructureRefreshScope } from "@/lib/table/tableStructureMetadataLoading";
@@ -1196,7 +1200,11 @@ function partitionRowHint(node: PgPartitionNode): string | undefined {
 }
 // The Constraints tab hides foreign keys when the dedicated Foreign Keys tab
 // is also shown, mirroring DataGrid/ObjectBrowser.
-const constraintsForTab = computed(() => constraintsForConstraintsTab(constraints.value, tableMetadataCapabilities.value.foreignKeys));
+const constraintsForTab = computed(() => {
+  const rows = constraintsForConstraintsTab(constraints.value, tableMetadataCapabilities.value.foreignKeys);
+  const edits = sqlServerConstraintDraft.value?.changes;
+  return edits ? rows.filter((row) => !edits.some((edit) => edit.original?.definition.name === row.name)) : rows;
+});
 const triggers = ref<EditableStructureTrigger[]>([]);
 const triggersLoaded = ref(false);
 // Master-detail layout: the list shows one compact row per trigger and the
@@ -2635,6 +2643,112 @@ const existingOracleForeignKeySession = ref<{ revision: number; configFingerprin
 const newOracleForeignKeyPlan = shallowRef<OracleForeignKeyCreatePlan>();
 const newOracleForeignKeySession = ref<{ revision: number; configFingerprint: string; draftFingerprint: string }>();
 const oracleForeignKeyBusy = ref(false);
+const sqlServerConstraintDraft = ref<SqlServerConstraintDraft>();
+const sqlServerForm = ref<SqlServerConstraintForm>();
+const sqlServerFormLoading = ref(false);
+const sqlServerConfirming = ref(false);
+const sqlServerConfirmationScope = `structure-sqlserver-constraint:${uuid()}`;
+const isSqlServerConstraintEditor = computed(() => {
+  const config = connection.value;
+  if (config?.db_type !== "sqlserver" || sqlServerUsesLegacyCompatibility(config) || (props.tableType && props.tableType !== "table")) return false;
+  if (parseSqlServerLinkedSchema(props.schema) || (props.catalog && props.catalog !== props.database)) return false;
+  // Existing-table batches use THROW, available from SQL Server 2012.
+  const major = Number.parseInt(config.database_info?.productVersion ?? "", 10);
+  return isCreateMode.value || !Number.isFinite(major) || major >= 11;
+});
+const canWriteSqlServerConstraints = computed(() => isSqlServerConstraintEditor.value && !connection.value?.read_only && !saving.value && !sqlServerConfirming.value && !postSaveRefreshing.value);
+const sqlServerActionsDisabled = computed(() => !canWriteSqlServerConstraints.value || loading.value || constraintsLoading.value || sqlServerFormLoading.value || !!sqlServerForm.value || (!isCreateMode.value && (!constraintsLoaded.value || !!secondaryMetadataErrors.value.constraints)));
+const sqlServerFormColumns = computed(() =>
+  columns.value.length
+    ? columns.value
+        .filter((c) => !c.markedForDrop)
+        .map((c) => draftColumnNameForSql(c.name, c.original?.name))
+        .filter(Boolean)
+    : (sqlServerForm.value?.baseline?.columns ?? []),
+);
+const sqlServerConstraintIdentity = computed(() =>
+  connection.value?.db_type === "sqlserver" ? JSON.stringify([props.connectionId, props.database, props.catalog, props.schema, props.tableName, props.tableType, props.exactIdentity, store.connectionStateRevision(props.connectionId), connectionConfigFingerprint(connection.value)]) : "",
+);
+
+function sqlServerConstraintWarning() {
+  const draft = sqlServerConstraintDraft.value;
+  if (draft && (!isSqlServerConstraintEditor.value || connection.value?.read_only || draft.identity !== sqlServerConstraintIdentity.value)) return "The connection or table changed. Review the current catalog before editing constraints.";
+}
+
+async function readSqlServerConstraintBaseline(info?: ConstraintInfo) {
+  const { connectionId, database, schema, tableName } = ddlRequest();
+  const result = await api.executeQuery(connectionId, database, sqlServerConstraintCatalogSql(schema, tableName, info?.name), undefined, undefined, { maxRows: 30001 });
+  return readSqlServerConstraintCatalog(result, database, schema, tableName, info);
+}
+
+async function openSqlServerConstraint(kind: SqlServerConstraintDefinition["kind"], info?: ConstraintInfo, drop = false) {
+  if (sqlServerActionsDisabled.value) return;
+  const identity = sqlServerConstraintIdentity.value;
+  sqlServerFormLoading.value = true;
+  errorMessage.value = "";
+  try {
+    const draft = sqlServerConstraintDraft.value;
+    const issue = sqlServerConstraintWarning();
+    if (issue) throw new Error(issue);
+    const { baseline, original } = isCreateMode.value ? { baseline: undefined, original: null } : await readSqlServerConstraintBaseline(info);
+    if (primaryKeyUnmounted || identity !== sqlServerConstraintIdentity.value || !canWriteSqlServerConstraints.value) return;
+    if (draft && JSON.stringify(draft.baseline) !== JSON.stringify(baseline)) throw new Error("The table changed. Refresh the constraint catalog.");
+    const target: SqlServerConstraintDefinition = original ? cloneDraftValue(original.definition) : kind === "check" ? { kind, name: "", expression: "" } : { kind, name: "", columns: [] };
+    const form = { id: uuid(), identity, baseline, original, target };
+    if (drop) sqlServerConstraintDraft.value = stageSqlServerConstraint(draft, form, null);
+    else sqlServerForm.value = form;
+  } catch (error) {
+    if (identity === sqlServerConstraintIdentity.value) errorMessage.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    sqlServerFormLoading.value = false;
+  }
+}
+
+function reeditSqlServerConstraint(id: string) {
+  const draft = sqlServerConstraintDraft.value;
+  const item = draft?.changes.find((change) => change.id === id);
+  if (!draft || !item?.target || sqlServerActionsDisabled.value || sqlServerConstraintWarning()) return;
+  sqlServerForm.value = { id, identity: draft.identity, baseline: draft.baseline, original: item.original, target: cloneDraftValue(item.target) };
+}
+
+function undoSqlServerConstraint(id: string) {
+  const draft = sqlServerConstraintDraft.value;
+  if (!draft || saving.value || sqlServerConfirming.value) return;
+  const changes = draft.changes.filter((item) => item.id !== id);
+  sqlServerConstraintDraft.value = changes.length ? { ...draft, changes } : undefined;
+  errorMessage.value = "";
+}
+
+const sqlServerFormError = computed(() => {
+  const form = sqlServerForm.value;
+  if (!form) return "";
+  const target = form.target;
+  const name = target.name.trim().toLowerCase();
+  if (!name || target.name.length > 128) return "Enter a constraint name of up to 128 characters.";
+  const taken = [
+    ...constraints.value.filter((row) => row.name !== form.original?.definition.name && !sqlServerConstraintDraft.value?.changes.some((edit) => edit.original?.definition.name === row.name)).map((row) => row.name),
+    ...(sqlServerConstraintDraft.value?.changes.filter((edit) => edit.id !== form.id).map((edit) => edit.target?.name) ?? []),
+  ];
+  if (taken.some((value) => value?.toLowerCase() === name)) return "This constraint name is already in use.";
+  if (target.kind === "check" && !target.expression.trim()) return "Enter a CHECK expression.";
+  if (target.kind === "unique" && (!target.columns.length || target.columns.some((column) => !sqlServerFormColumns.value.includes(column)) || new Set(target.columns).size !== target.columns.length)) return "Select distinct columns for the UNIQUE constraint.";
+  return "";
+});
+
+function acceptSqlServerConstraint() {
+  const form = sqlServerForm.value;
+  if (!form || !canWriteSqlServerConstraints.value || form.identity !== sqlServerConstraintIdentity.value || sqlServerFormError.value) return;
+  sqlServerConstraintDraft.value = stageSqlServerConstraint(sqlServerConstraintDraft.value, form, form.target);
+  sqlServerForm.value = undefined;
+}
+
+function moveSqlServerConstraintColumn(position: number, offset: number) {
+  const target = sqlServerForm.value?.target;
+  if (target?.kind !== "unique") return;
+  const destination = position + offset;
+  if (destination >= 0 && destination < target.columns.length) target.columns.splice(destination, 0, ...target.columns.splice(position, 1));
+}
+
 const oracleConstraintDraft = ref<OracleConstraintChange>();
 const oracleConstraintPlan = shallowRef<OracleConstraintPlan>();
 const oracleConstraintSession = ref<{ revision: number; configFingerprint: string; draftFingerprint: string }>();
@@ -2661,6 +2775,7 @@ const oracleForeignKeyConfirmationScope = `structure-oracle-foreign-key:${uuid()
 onBeforeUnmount(() => {
   primaryKeyUnmounted = true;
   cancelTriggerStructureConfirmation();
+  if (sqlServerConfirming.value) productionSafetyStore.cancelScope(sqlServerConfirmationScope);
   if (primaryKeyBusy.value) productionSafetyStore.cancelScope(primaryKeyConfirmationScope);
   if (saving.value) productionSafetyStore.cancelScope(oracleForeignKeyConfirmationScope);
   if (saving.value) productionSafetyStore.cancelScope(oracleConstraintConfirmationScope);
@@ -2685,6 +2800,9 @@ watch(
     existingOracleForeignKeySession.value = undefined;
     newOracleForeignKeyPlan.value = undefined;
     newOracleForeignKeySession.value = undefined;
+    sqlServerConstraintDraft.value = undefined;
+    sqlServerForm.value = undefined;
+    if (sqlServerConfirming.value) productionSafetyStore.cancelScope(sqlServerConfirmationScope);
     oracleConstraintDraft.value = undefined;
     oracleConstraintPlan.value = undefined;
     oracleConstraintSession.value = undefined;
@@ -3294,6 +3412,7 @@ function createCurrentDraft(initialized = true): TableStructureEditorDraft {
     constraints: cloneDraftValue(constraints.value),
     existingPrimaryKey: existingPrimaryKeyDraft.value ? cloneDraftValue(existingPrimaryKeyDraft.value) : undefined,
     oracleConstraintChange: oracleConstraintDraft.value ? cloneDraftValue(oracleConstraintDraft.value) : undefined,
+    sqlServerConstraintDraft: sqlServerConstraintDraft.value ? cloneDraftValue(sqlServerConstraintDraft.value) : undefined,
     oracleForeignKeyCreateRecovery: oracleForeignKeyCreateRecovery.value ? cloneDraftValue(oracleForeignKeyCreateRecovery.value) : undefined,
     oracleTriggerStructureRecovery: triggerStructureRecovery.value ? cloneDraftValue(triggerStructureRecovery.value) : undefined,
     constraintsLoaded: constraintsLoaded.value,
@@ -3414,6 +3533,7 @@ function restoreDraft(draft: TableStructureEditorDraft) {
   constraints.value = cloneDraftValue(draft.constraints || []);
   existingPrimaryKeyDraft.value = draft.existingPrimaryKey ? cloneDraftValue(draft.existingPrimaryKey) : undefined;
   oracleConstraintDraft.value = draft.oracleConstraintChange ? cloneDraftValue(draft.oracleConstraintChange) : undefined;
+  sqlServerConstraintDraft.value = draft.sqlServerConstraintDraft ? cloneDraftValue(draft.sqlServerConstraintDraft) : undefined;
   oracleForeignKeyCreateRecovery.value = draft.oracleForeignKeyCreateRecovery ? cloneDraftValue(draft.oracleForeignKeyCreateRecovery) : undefined;
   triggerStructureRecovery.value = draft.oracleTriggerStructureRecovery ? cloneDraftValue(draft.oracleTriggerStructureRecovery) : undefined;
   if (oracleForeignKeyCreateRecovery.value) {
@@ -3557,6 +3677,7 @@ function markDraftHydratedAndSync() {
 function hasPendingStructureChanges(includeExistingPrimaryKey = true, includeOracleConstraint = true): boolean {
   if (includeExistingPrimaryKey && existingPrimaryKeyChanged.value) return true;
   if (includeOracleConstraint && oracleConstraintChanged.value) return true;
+  if (sqlServerConstraintDraft.value?.changes.length) return true;
   if (isCreateMode.value) {
     return (
       !!newTableName.value.trim() ||
@@ -3790,6 +3911,7 @@ function structureChangeOptions(): BuildTableStructureChangeSqlOptions {
     primaryKeyName: willCreateNewPrimaryKey.value ? primaryKeyName.value.trim() || undefined : undefined,
     primaryKeyChange: existingPrimaryKeyChanged.value ? cloneDraftValue(existingPrimaryKeyDraft.value) : undefined,
     oracleConstraintChanges: oracleConstraintChanged.value && oracleConstraintDraft.value ? [cloneDraftValue(oracleConstraintDraft.value)] : undefined,
+    sqlServerConstraints: sqlServerConstraintDraft.value ? { baseline: sqlServerConstraintDraft.value.baseline, changes: sqlServerConstraintDraft.value.changes.map(({ original, target }) => ({ original, target })) } : undefined,
   };
 }
 
@@ -3818,7 +3940,7 @@ async function refreshSqlPreview() {
   existingOracleForeignKeySession.value = undefined;
   newOracleForeignKeyPlan.value = undefined;
   newOracleForeignKeySession.value = undefined;
-  const indexWriteWarning = schemaIndexWriteWarning();
+  const indexWriteWarning = sqlServerConstraintWarning() ?? schemaIndexWriteWarning();
   if (indexWriteWarning) {
     pendingStatements.value = [];
     warnings.value = [indexWriteWarning];
@@ -4137,7 +4259,8 @@ async function refreshSqlPreview() {
     const exactChanges = options.triggers?.some((trigger) => trigger.oracleExact && triggerChanged(trigger));
     if (exactChanges && !result.warnings.length && !("oracleTriggerContract" in result && result.oracleTriggerContract === 1) && !triggerOperations?.length) throw new Error("Update the trigger SQL provider and regenerate the table preview; exact trigger operations are missing");
     const exactStatement = (index: number) => triggerOperations?.some((operation) => index >= operation.statementIndex && index < operation.statementIndex + operation.statementCount);
-    const actualStatements = hasSqliteTypeChange.value ? statements : statements.map((statement, index) => (exactStatement(index) ? statement : applyDdlGenerationPreferences(statement, sqlFormatDialectForDbType(databaseType.value))));
+    if (options.sqlServerConstraints && !result.warnings.length && !("sqlServerConstraintContract" in result && result.sqlServerConstraintContract === 1)) throw new Error("The SQL provider does not support named SQL Server constraints. Update it before saving.");
+    const actualStatements = hasSqliteTypeChange.value || options.sqlServerConstraints ? statements : statements.map((statement, index) => (exactStatement(index) ? statement : applyDdlGenerationPreferences(statement, sqlFormatDialectForDbType(databaseType.value))));
     if (triggerOperations?.length && !result.warnings.length) {
       const plan = await prepareOracleTriggerStructurePlan({
         target: {
@@ -4184,6 +4307,10 @@ const canApply = computed(
     !oracleConstraintBusy.value &&
     (databaseType.value !== "starrocks" || !starrocksStatusBusy.value) &&
     !postSaveRefreshing.value &&
+    !sqlServerForm.value &&
+    !sqlServerFormLoading.value &&
+    !sqlServerConfirming.value &&
+    !sqlServerConstraintWarning() &&
     !oracleIndexRefreshError.value &&
     !schemaIndexWriteWarning() &&
     !secondaryMetadataLoading.value &&
@@ -4259,6 +4386,8 @@ function resetState() {
   partitioning.value = null;
   triggers.value = [];
   triggersLoaded.value = false;
+  sqlServerConstraintDraft.value = undefined;
+  sqlServerForm.value = undefined;
   partitionOperations.value = [];
   createPartitioningEnabled.value = false;
   createPartitioningKind.value = "range";
@@ -4350,6 +4479,8 @@ async function reloadStructureFromDatabase() {
     dorisLayoutLoaded = false;
     dorisLayoutError.value = "";
   }
+  sqlServerConstraintDraft.value = undefined;
+  sqlServerForm.value = undefined;
   // Refreshing from the database discards every other draft; pending partition
   // operations must not survive it and still be applied on save.
   partitionOperations.value = [];
@@ -7941,7 +8072,7 @@ async function applyTriggerStructure(validation?: { preflight: () => Promise<voi
 }
 
 async function applyChanges() {
-  const indexWriteWarning = schemaIndexWriteWarning();
+  const indexWriteWarning = sqlServerConstraintWarning() ?? schemaIndexWriteWarning();
   if (indexWriteWarning) {
     errorMessage.value = indexWriteWarning;
     return false;
@@ -7981,7 +8112,8 @@ async function applyChanges() {
   const sql = previewSqlText.value;
   const submittedStarRocksTarget = starrocksStatusTarget.value;
   const connection = store.getConfig(props.connectionId);
-  const exactTarget = props.exactIdentity ? ddlRequest() : undefined;
+  const namedConstraints = sqlServerConstraintDraft.value;
+  const exactTarget = props.exactIdentity || namedConstraints ? ddlRequest() : undefined;
   const exactRevision = store.connectionStateRevision(props.connectionId);
   const exactConfig = connection ? connectionConfigFingerprint(connection) : "";
   const exactDraft = JSON.stringify(structureChangeOptions());
@@ -7992,17 +8124,24 @@ async function applyChanges() {
       JSON.stringify(ddlRequest()) === JSON.stringify(exactTarget) &&
       store.connectionStateRevision(exactTarget.connectionId) === exactRevision &&
       (store.getConfig(exactTarget.connectionId) ? connectionConfigFingerprint(store.getConfig(exactTarget.connectionId)!) : "") === exactConfig);
-  const exactDraftCurrent = () => exactContextCurrent() && (!exactTarget || (sql === previewSqlText.value && exactDraft === JSON.stringify(structureChangeOptions())));
+  const exactDraftCurrent = () =>
+    exactContextCurrent() && (!namedConstraints || (!sqlServerConstraintWarning() && !sqlServerForm.value && !sqlPreviewPending.value && !sqlPreviewLoading.value)) && (!exactTarget || (sql === previewSqlText.value && exactDraft === JSON.stringify(structureChangeOptions())));
   const productionContext = productionContextForDatabase(connection, props.database);
   if (productionContext.active) {
-    const confirmed = await productionSafetyStore.requestConfirmation({
-      sql,
-      connectionName: connection?.name,
-      database: props.database,
-      productionDatabases: productionContext.databases,
-      source: t("production.sourceStructure"),
-    });
-    if (!confirmed) return false;
+    if (namedConstraints) sqlServerConfirming.value = true;
+    try {
+      const confirmed = await productionSafetyStore.requestConfirmation({
+        sql,
+        connectionName: connection?.name,
+        database: props.database,
+        productionDatabases: productionContext.databases,
+        source: t("production.sourceStructure"),
+        ...(namedConstraints ? { scopeId: sqlServerConfirmationScope } : {}),
+      });
+      if (!confirmed) return false;
+    } finally {
+      if (namedConstraints) sqlServerConfirming.value = false;
+    }
   }
   if (!exactDraftCurrent()) return false;
   saving.value = true;
@@ -8057,15 +8196,28 @@ async function applyChanges() {
   const configuredTimeoutSecs = queryTimeoutSecsForConnection(connection, settingsStore.editorSettings.globalQueryTimeoutSecs);
   const executionTimeoutSecs = queryTimeoutSecsForConcurrentIndex(configuredTimeoutSecs, hasConcurrentIndexBuild);
   let exactIndexSubmitted = false;
+  let namedSubmitted = false;
   try {
+    if (namedConstraints?.baseline) {
+      const fresh = await readSqlServerConstraintBaseline();
+      if (JSON.stringify(fresh.baseline) !== JSON.stringify(namedConstraints.baseline)) throw new Error("The SQL Server table changed since this draft was opened. Refresh the table definition.");
+      refreshScope.constraints = true;
+      refreshScope.indexes = true;
+    } else if (namedConstraints && exactTarget) {
+      const probe = await api.executeQuery(exactTarget.connectionId, exactTarget.database, sqlServerCreateTargetSql(exactTarget.schema, newTableName.value.trim()), undefined, undefined, { maxRows: 1 });
+      const row = probe.rows[0];
+      if (!row || row[0] !== exactTarget.database || row[1] !== null) throw new Error("The new table name is already in use or its database could not be verified. Check the catalog before saving.");
+    }
     // An edited DDL script is always executed as the batch it previews as; the
     // SQLite rebuild path would rebuild from the structure draft instead.
     if (!exactDraftCurrent()) return false;
-    exactIndexSubmitted = !!exactTarget && refreshScope.indexes;
+    exactIndexSubmitted = !!props.exactIdentity && refreshScope.indexes;
+    namedSubmitted = !!namedConstraints;
     const result =
       hasSqliteTypeChange.value && !ddlDirty.value
         ? await api.applySqliteTableStructureChange(props.connectionId, props.database, structureChangeOptions(), sqliteSchemaRevision.value!)
         : await api.executeBatch(exactTarget?.connectionId ?? props.connectionId, exactTarget?.database ?? props.database, exactTarget ? submittedStatements : pendingStatements.value, exactTarget?.schema ?? props.schema, executionTimeoutSecs, useTransaction);
+    if (namedConstraints && (result?.execution_error || !Number.isFinite(result?.affected_rows))) throw new Error("The connection did not acknowledge the constraint change.");
     if (databaseType.value === "starrocks") starrocksSubmittedSql.value = { target: submittedStarRocksTarget, sql };
     await recordStructureHistory(sql, startedAt, true, result, undefined, exactTarget);
     if (!exactContextCurrent()) return true;
@@ -8076,6 +8228,8 @@ async function applyChanges() {
       await invalidateObjectDdl(ddlRequest());
       loadedMetadataFacets.clear();
     }
+    if (!exactContextCurrent()) return true;
+    if (namedConstraints) sqlServerConstraintDraft.value = undefined;
     toast(t(isCreateMode.value ? "structureEditor.created" : databaseType.value === "starrocks" && refreshScope.columns ? "starrocksLayout.alterSubmitted" : "structureEditor.saved"), 4000);
     sqlPreviewPending.value = false;
     sqlPreviewLoading.value = false;
@@ -8129,7 +8283,26 @@ async function applyChanges() {
     // behind; surface that so retries are not silently doomed.
     const invalidIndexHint = hasConcurrentIndexBuild && /already exists/i.test(rawMessage) ? `\n\n${t("structureEditor.invalidIndexRetryHint")}` : "";
     const starrocksSchemaChangeBusy = databaseType.value === "starrocks" && /a schema change operation is in progress on the table\b/i.test(rawMessage);
-    errorMessage.value = starrocksSchemaChangeBusy ? t("starrocksLayout.schemaChangeBusy", { table: props.tableName }) : `${rawMessage}${invalidIndexHint}`;
+    let constraintHint = "";
+    if (namedSubmitted && exactTarget) {
+      constraintHint = "\nSave was not confirmed. Your constraint draft has been kept.";
+      if (namedConstraints?.baseline) {
+        try {
+          invalidateTableMetadataCache(exactTarget);
+          await Promise.all([invalidateObjectMetadataCache(exactTarget), invalidateObjectDdl(exactTarget)]);
+          const rows = await api.listConstraints(exactTarget.connectionId, exactTarget.database, exactTarget.schema, exactTarget.tableName, exactTarget.catalog);
+          if (!exactContextCurrent()) return false;
+          constraints.value = rows;
+          constraintsLoaded.value = true;
+          loadedMetadataFacets.delete("indexes");
+          ddlFetched.value = false;
+        } catch {
+          constraintHint += " Refresh the table to read its current constraints.";
+        }
+      }
+      if (!exactContextCurrent()) return false;
+    }
+    errorMessage.value = starrocksSchemaChangeBusy ? t("starrocksLayout.schemaChangeBusy", { table: props.tableName }) : `${rawMessage}${invalidIndexHint}${constraintHint}`;
     await recordStructureHistory(sql, startedAt, false, undefined, starrocksSchemaChangeBusy ? rawMessage : errorMessage.value, exactTarget);
     return false;
   } finally {
@@ -8694,6 +8867,8 @@ watch(
     ddlDraft,
     existingPrimaryKeyDraft,
     oracleConstraintDraft,
+    sqlServerConstraintDraft,
+    () => (sqlServerConstraintDraft.value ? sqlServerConstraintIdentity.value : undefined),
     columns,
     indexes,
     foreignKeys,
@@ -9413,23 +9588,23 @@ watch(
                 <Plus :class="structureIconClass" />
                 <span class="structure-toolbar-label">{{ t("structureEditor.addForeignKey") }}</span>
               </Button>
-              <template v-if="activeTab === 'constraints' && isOracleConstraintEditor">
+              <template v-if="activeTab === 'constraints' && (isOracleConstraintEditor || isSqlServerConstraintEditor)">
                 <Button
                   size="sm"
                   :class="[structureToolbarButtonClass, 'structure-toolbar-action']"
-                  :disabled="saving || oracleConstraintBusy || !!oracleConstraintDraft"
+                  :disabled="isSqlServerConstraintEditor ? sqlServerActionsDisabled : saving || oracleConstraintBusy || !!oracleConstraintDraft"
                   :title="t('structureEditor.addCheckConstraint')"
                   :aria-label="t('structureEditor.addCheckConstraint')"
-                  @click="addOracleConstraint('check')"
+                  @click="isSqlServerConstraintEditor ? openSqlServerConstraint('check') : addOracleConstraint('check')"
                   ><Plus :class="structureIconClass" /><span class="structure-toolbar-label">{{ t("structureEditor.addCheckConstraint") }}</span></Button
                 >
                 <Button
                   size="sm"
                   :class="[structureToolbarButtonClass, 'structure-toolbar-action']"
-                  :disabled="saving || oracleConstraintBusy || !!oracleConstraintDraft"
+                  :disabled="isSqlServerConstraintEditor ? sqlServerActionsDisabled : saving || oracleConstraintBusy || !!oracleConstraintDraft"
                   :title="t('structureEditor.addUniqueConstraint')"
                   :aria-label="t('structureEditor.addUniqueConstraint')"
-                  @click="addOracleConstraint('unique')"
+                  @click="isSqlServerConstraintEditor ? openSqlServerConstraint('unique') : addOracleConstraint('unique')"
                   ><Plus :class="structureIconClass" /><span class="structure-toolbar-label">{{ t("structureEditor.addUniqueConstraint") }}</span></Button
                 >
               </template>
@@ -10376,6 +10551,48 @@ watch(
             class="col-start-1 row-start-2 structure-card-scroller m-0 min-h-0 flex-1 overflow-auto p-[var(--structure-cell-px)]"
             @scroll.passive="onStructureContentScroll('constraints', $event)"
           >
+            <div v-if="sqlServerForm && isSqlServerConstraintEditor" class="mb-2 space-y-2 rounded-md border p-3" data-sqlserver-constraint-form>
+              <div class="flex items-center gap-2">
+                <Badge variant="outline">{{ sqlServerForm.target.kind.toUpperCase() }}</Badge>
+                <Input v-model="sqlServerForm.target.name" :aria-label="t('structureEditor.constraintName')" :placeholder="t('structureEditor.constraintName')" maxlength="128" />
+              </div>
+              <textarea v-if="sqlServerForm.target.kind === 'check'" v-model="sqlServerForm.target.expression" :aria-label="t('structureEditor.checkExpression')" :placeholder="t('structureEditor.checkExpression')" class="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm" />
+              <template v-else>
+                <div v-for="(name, position) in sqlServerForm.target.columns" :key="name" class="flex items-center gap-1">
+                  <span class="min-w-0 flex-1 truncate font-mono">{{ position + 1 }}. {{ name }}</span>
+                  <Button variant="ghost" size="icon-xs" :aria-label="t('oceanbasePrimaryKey.moveUp')" :disabled="position === 0" @click="moveSqlServerConstraintColumn(position, -1)"><ChevronUp class="h-4 w-4" /></Button>
+                  <Button variant="ghost" size="icon-xs" :aria-label="t('oceanbasePrimaryKey.moveDown')" :disabled="position === sqlServerForm.target.columns.length - 1" @click="moveSqlServerConstraintColumn(position, 1)"><ChevronDown class="h-4 w-4" /></Button>
+                  <Button variant="ghost" size="icon-xs" :aria-label="t('common.delete')" @click="sqlServerForm.target.columns.splice(position, 1)"><X class="h-4 w-4" /></Button>
+                </div>
+                <Select
+                  model-value=""
+                  @update:model-value="
+                    (name) => {
+                      if (name && sqlServerForm?.target.kind === 'unique' && !sqlServerForm.target.columns.includes(String(name))) sqlServerForm.target.columns.push(String(name));
+                    }
+                  "
+                >
+                  <SelectTrigger :aria-label="t('structureEditor.addColumn')"><SelectValue :placeholder="t('structureEditor.addColumn')" /></SelectTrigger>
+                  <SelectContent
+                    ><SelectItem v-for="name in sqlServerFormColumns.filter((value) => sqlServerForm?.target.kind === 'unique' && !sqlServerForm.target.columns.includes(value))" :key="name" :value="name">{{ name }}</SelectItem></SelectContent
+                  >
+                </Select>
+              </template>
+              <p v-if="sqlServerFormError" class="text-xs text-muted-foreground">{{ sqlServerFormError }}</p>
+              <div class="flex gap-2">
+                <Button size="sm" :disabled="!canWriteSqlServerConstraints || !!sqlServerFormError || sqlServerForm.identity !== sqlServerConstraintIdentity" @click="acceptSqlServerConstraint">{{ t("common.confirm") }}</Button>
+                <Button size="sm" variant="ghost" @click="sqlServerForm = undefined">{{ t("common.cancel") }}</Button>
+              </div>
+            </div>
+            <div v-for="edit in sqlServerConstraintDraft?.changes" :key="edit.id" class="mb-1.5 rounded-md border p-2 text-sm" :data-sqlserver-constraint-draft="edit.target?.name ?? edit.original?.definition.name">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono" :class="{ 'line-through': !edit.target }">{{ edit.target?.name ?? edit.original?.definition.name }}</span>
+                <Badge variant="outline">{{ (edit.target ?? edit.original?.definition)?.kind.toUpperCase() }}</Badge>
+                <Button v-if="edit.target" size="sm" variant="ghost" :disabled="sqlServerActionsDisabled || !!sqlServerConstraintWarning()" @click="reeditSqlServerConstraint(edit.id)">{{ t("common.edit") }}</Button>
+                <Button size="sm" variant="ghost" :disabled="saving || sqlServerConfirming || !!sqlServerForm" @click="undoSqlServerConstraint(edit.id)">{{ t("grid.undoChange") }}</Button>
+              </div>
+              <div v-if="edit.target" class="break-all font-mono text-muted-foreground">{{ edit.target.kind === "check" ? edit.target.expression : edit.target.columns.join(", ") }}</div>
+            </div>
             <div v-if="constraintsLoading" class="flex items-center justify-center gap-2 py-10 text-muted-foreground">
               <Loader2 class="h-4 w-4 animate-spin" />
               {{ t("common.loading") }}
@@ -10383,7 +10600,7 @@ watch(
             <div v-else-if="secondaryMetadataErrors.constraints" class="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
               {{ secondaryMetadataErrors.constraints }}
             </div>
-            <div v-else-if="constraintsForTab.length === 0" class="py-10 text-center text-muted-foreground">
+            <div v-else-if="constraintsForTab.length === 0 && !sqlServerForm && !sqlServerConstraintDraft" class="py-10 text-center text-muted-foreground">
               {{ t("structureEditor.emptyReadonly") }}
             </div>
             <div v-else class="space-y-1.5">
@@ -10401,6 +10618,14 @@ watch(
                   <template v-if="canEditExistingPrimaryKey && constraint.constraint_type === 'PRIMARY KEY'">
                     <Button variant="ghost" size="sm" :disabled="loading || saving || primaryKeyBusy" @click="editExistingPrimaryKey(constraint)">{{ t("common.edit") }}</Button>
                     <Button variant="ghost" size="sm" :disabled="loading || saving || primaryKeyBusy" @click="editExistingPrimaryKey(constraint, true)">{{ t("common.delete") }}</Button>
+                  </template>
+                  <template v-if="isSqlServerConstraintEditor && ['CHECK', 'UNIQUE'].includes(constraint.constraint_type)">
+                    <Button variant="ghost" size="sm" :disabled="sqlServerActionsDisabled" :aria-label="`Edit constraint ${constraint.name}`" :data-constraint-edit="constraint.name" @click="openSqlServerConstraint(constraint.constraint_type === 'CHECK' ? 'check' : 'unique', constraint)">{{
+                      t("common.edit")
+                    }}</Button>
+                    <Button variant="ghost" size="sm" :disabled="sqlServerActionsDisabled" :aria-label="`Delete constraint ${constraint.name}`" :data-constraint-delete="constraint.name" @click="openSqlServerConstraint(constraint.constraint_type === 'CHECK' ? 'check' : 'unique', constraint, true)">{{
+                      t("common.delete")
+                    }}</Button>
                   </template>
                   <template v-if="isOracleConstraintEditor && ['CHECK', 'UNIQUE'].includes(constraint.constraint_type)">
                     <Button variant="ghost" size="sm" :disabled="loading || saving || oracleConstraintBusy || !!oracleConstraintDraft" :aria-label="`Edit constraint ${constraint.name}`" :data-constraint-edit="constraint.name" @click="editOracleConstraint(constraint)">{{ t("common.edit") }}</Button>

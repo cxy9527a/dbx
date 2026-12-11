@@ -1,5 +1,6 @@
 package com.dbx.agent.sqlserverlegacy;
 
+import com.dbx.agent.CheckConstraintInfo;
 import com.dbx.agent.ConfiguredJdbcAgent;
 import com.dbx.agent.ExecuteQueryOptions;
 import com.dbx.agent.JdbcExecutor;
@@ -20,8 +21,13 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -58,6 +64,13 @@ public final class SqlServerLegacyAgent extends ConfiguredJdbcAgent {
         "TRUSTSERVERCERTIFICATE",
         "SSLPROTOCOL"
     );
+    private static final Set<String> RESTORE_HEADER_DATETIME_COLUMNS = Set.of(
+        "BackupStartDate", "BackupFinishDate", "LastValidRestoreTime", "DatabaseCreationDate", "ExpirationDate"
+    );
+    private static final DateTimeFormatter RESTORE_HEADER_DATETIME_FORMAT = new DateTimeFormatterBuilder()
+        .appendPattern("uuuu-MM-dd HH:mm:ss")
+        .appendFraction(ChronoField.NANO_OF_SECOND, 1, 3, true)
+        .toFormatter(Locale.ROOT);
     private static final JdbcAgentProfile PROFILE = new JdbcAgentProfile(
         "com.microsoft.sqlserver.jdbc.SQLServerDriver",
         "jdbc:sqlserver://{host}:{port};databaseName={database};",
@@ -300,6 +313,28 @@ public final class SqlServerLegacyAgent extends ConfiguredJdbcAgent {
         manualTransactionSession = false;
         manualTransactionExecuted = false;
         sqlServer2000Mode = false;
+    }
+
+    @Override
+    protected JdbcExecutor.ResultValueReader resultValueReader() {
+        // jTDS formats the TDS datetime fields directly and lacks the JDBC 4.2 typed getter.
+        if (sqlServer2000Mode) return super.resultValueReader();
+        return (JdbcExecutor.ColumnAwareResultValueReader) this::readSqlServerValue;
+    }
+
+    private Object readSqlServerValue(ResultSet rows, int index, int sqlType, String columnTypeName) throws SQLException {
+        // mssql-jdbc reports the same datetime as -151 on SQL Server 2005 and TIMESTAMP on newer servers.
+        String label = "datetime".equalsIgnoreCase(columnTypeName) ? rows.getMetaData().getColumnLabel(index) : null;
+        if (label == null || !RESTORE_HEADER_DATETIME_COLUMNS.contains(label)) {
+            return resultValue(rows, index, sqlType);
+        }
+        try {
+            // getString passes through Timestamp, which moves a wall time in a JVM DST gap forward.
+            LocalDateTime value = rows.getObject(index, LocalDateTime.class);
+            return value == null ? null : RESTORE_HEADER_DATETIME_FORMAT.format(value);
+        } catch (SQLFeatureNotSupportedException | AbstractMethodError unsupported) {
+            throw new SQLFeatureNotSupportedException("Cannot read " + label + " as a SQL Server wall time", unsupported);
+        }
     }
 
     @Override
@@ -775,13 +810,8 @@ public final class SqlServerLegacyAgent extends ConfiguredJdbcAgent {
 
     @Override
     public String getTableDdl(String schema, String table) {
-        List<IndexInfo> indexes;
-        try {
-            indexes = listIndexes(schema, table);
-        } catch (RuntimeException error) {
-            indexes = Collections.emptyList();
-        }
-
+        schema = metadataSchema(schema, table);
+        List<ColumnInfo> columns = getColumns(schema, table);
         List<ForeignKeyInfo> foreignKeys;
         try {
             foreignKeys = listForeignKeys(schema, table);
@@ -796,18 +826,75 @@ public final class SqlServerLegacyAgent extends ConfiguredJdbcAgent {
             // Extended properties are optional; base DDL must remain available.
         }
 
-        String ddl = DdlBuilder.buildTableDdl(
-            schema,
-            table,
-            getColumns(schema, table),
-            indexes,
-            foreignKeys,
-            Collections.emptyList(),
-            false,
-            false,
-            null
-        );
+        int major;
+        try {
+            major = requireConnection().getMetaData().getDatabaseMajorVersion();
+        } catch (SQLException | RuntimeException unavailable) {
+            major = 0; // JDBC metadata-only export below also covers drivers without a server version.
+        }
+        String ddl;
+        if (major >= 9) {
+            try (PreparedStatement statement = requireConnection().prepareStatement(constraintDdlSql(major))) {
+                statement.setString(1, schema);
+                statement.setString(2, table);
+                try (ResultSet rows = statement.executeQuery()) {
+                    ddl = renderCatalogDdl(schema, table, columns, foreignKeys, rows);
+                }
+            } catch (SQLException error) {
+                throw new IllegalStateException("Cannot read SQL Server CHECK, key and index definitions: " + error.getMessage(), error);
+            }
+        } else {
+            List<IndexInfo> indexes;
+            try {
+                indexes = listIndexes(schema, table);
+            } catch (RuntimeException error) {
+                indexes = Collections.emptyList();
+            }
+            ddl = "-- Partial JDBC DDL: CHECK definitions are unavailable and UNIQUE constraints may appear as indexes.\n"
+                + DdlBuilder.buildTableDdl(schema, table, columns, indexes, foreignKeys);
+        }
         return appendTableCommentDdl(ddl, schema, table, tableComment);
+    }
+
+    static String constraintDdlSql(int major) {
+        try (var resource = Objects.requireNonNull(SqlServerLegacyAgent.class.getResourceAsStream("/sqlserver-table-constraints.sql"))) {
+            String sql = new String(resource.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            if (major == 9) {
+                sql = sql.replace("i.has_filter", "0").replace("i.filter_definition", "CAST(NULL AS nvarchar(max))");
+            }
+            return "DECLARE @table_id int; SET @table_id = OBJECT_ID(QUOTENAME(?) + N'.' + QUOTENAME(?));\n" + sql;
+        } catch (java.io.IOException error) {
+            throw new java.io.UncheckedIOException(error);
+        }
+    }
+
+    static String renderCatalogDdl(String schema, String table, List<ColumnInfo> columns,
+                                  List<ForeignKeyInfo> foreignKeys, ResultSet rows) throws SQLException {
+        String primaryKey = null;
+        List<CheckConstraintInfo> constraints = new ArrayList<>();
+        List<String> statements = new ArrayList<>();
+        List<String> restoreState = new ArrayList<>();
+        while (rows.next()) {
+            String kind = rows.getString("kind");
+            String definition = rows.getString("definition");
+            if (definition == null || definition.isBlank()) {
+                throw new SQLException("Cannot export SQL Server " + kind + " " + rows.getString("name")
+                    + ": definition is inaccessible or the index type is unsupported");
+            }
+            switch (kind) {
+                case "TABLE" -> schema = definition;
+                case "PRIMARY KEY" -> primaryKey = definition;
+                case "UNIQUE" -> constraints.add(new CheckConstraintInfo(null, definition));
+                case "CHECK", "INDEX", "WARNING" -> statements.add(definition);
+                default -> throw new SQLException("Unexpected SQL Server DDL metadata kind " + kind);
+            }
+            String state = rows.getString("restore_state");
+            if (state != null) restoreState.add(state);
+        }
+        String ddl = DdlBuilder.buildTableDdl(schema, table, columns, List.of(), foreignKeys, constraints,
+            false, false, null, false, primaryKey);
+        statements.addAll(restoreState);
+        return ddl + String.join("\n", statements);
     }
 
     static String tableCommentSql() {

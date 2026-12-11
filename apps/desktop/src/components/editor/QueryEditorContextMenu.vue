@@ -61,6 +61,8 @@ export interface QueryEditorContextMenuState {
   shortcuts: ShortcutSettings;
   expandSelectStar: (() => void) | undefined;
   canExplain?: boolean;
+  canParseOnly?: boolean;
+  previewSqlcmd?: () => void;
   hasContent?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
@@ -77,6 +79,7 @@ export interface QueryEditorContextMenuActions {
   executeScriptFromContextPosition?: () => void;
   executeInNewResultTabFromContextMenu: () => void;
   explainFromContextMenu?: () => void;
+  parseOnlyFromContextMenu: () => void;
   requestPreviewChanges: (sql?: string) => void;
   exportQueryFromContextMenu: (format: "csv" | "xlsx" | "txt") => void;
   toggleCommentFromContextMenu: () => void;
@@ -235,6 +238,7 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
             icon: GitBranch,
             shortcut: shortcuts.explainSql,
           },
+          ...(state.previewSqlcmd ? [{ sidebarActionId: "editor.contextMenu.previewSqlcmd", label: t("editor.contextMenu.previewSqlcmd"), action: state.previewSqlcmd, disabled: !state.hasContent, icon: FileCode }] : []),
           {
             sidebarActionId: "editor.previewChanges",
             label: t("editor.previewChanges"),
@@ -254,6 +258,7 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
             ],
           },
         ]),
+    ...(state.canParseOnly ? [{ sidebarActionId: "editor.contextMenu.parseOnly", label: t("editor.contextMenu.parseOnly"), action: actions.parseOnlyFromContextMenu, disabled: !state.hasContent, icon: TextSelect }] : []),
     ...queryContextObjectActions(state.contextObjectTarget?.type).map((action) => contextObjectMenuItem(action, state.contextObjectTarget)),
     {
       sidebarActionId: "editor.contextMenu.expandSelectStar",

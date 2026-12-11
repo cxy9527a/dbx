@@ -296,6 +296,8 @@ function getIconInfo(node: TreeNode): { icon: any; colorClass: string } | null {
       return { icon: Database, colorClass: "text-orange-500" };
     case "datafile":
       return { icon: FileCode, colorClass: "text-slate-500" };
+    case "sqlserver-server-objects":
+      return { icon: node.isExpanded ? FolderOpen : FolderClosed, colorClass: "text-slate-500" };
     case "linked-server-root":
       return { icon: Network, colorClass: "text-blue-500" };
     case "linked-server":
@@ -304,6 +306,12 @@ function getIconInfo(node: TreeNode): { icon: any; colorClass: string } | null {
       return { icon: Database, colorClass: "text-yellow-500" };
     case "linked-server-schema":
       return { icon: FolderOpen, colorClass: "text-sky-400" };
+    case "sqlserver-agent":
+    case "sqlserver-agent-jobs":
+    case "sqlserver-agent-activity":
+    case "sqlserver-database-security":
+    case "sqlserver-database-users":
+    case "sqlserver-database-roles":
     case "sqlserver-security":
     case "sqlserver-logins":
     case "sqlserver-roles":

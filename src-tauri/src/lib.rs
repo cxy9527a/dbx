@@ -21,6 +21,8 @@ mod startup_recovery;
 #[cfg(any(target_os = "windows", test))]
 mod webview2_legacy_css;
 #[cfg(target_os = "windows")]
+mod webview2_location;
+#[cfg(target_os = "windows")]
 mod webview2_preflight;
 #[cfg(any(target_os = "windows", test))]
 mod webview2_recovery;
@@ -2885,6 +2887,7 @@ pub fn run() {
             commands::local_backup::local_backup_import,
             commands::connection::test_connection,
             commands::connection::test_connection_with_info,
+            commands::connection::change_expired_password,
             commands::connection::connection_parameters,
             commands::connection::test_ssh_tunnel,
             commands::salesforce_oauth::salesforce_oauth_browser_authorize,
@@ -2990,6 +2993,14 @@ pub fn run() {
             commands::tab_runtime_cache::delete_tab_runtime_cache,
             commands::query::execute_query,
             commands::query::apply_sqlserver_security,
+            commands::query::get_sqlserver_agent_overview,
+            commands::query::get_sqlserver_agent_catalog,
+            commands::query::get_sqlserver_agent_job,
+            commands::query::get_sqlserver_linked_server_details,
+            commands::query::test_sqlserver_linked_server,
+            commands::query::apply_sqlserver_agent,
+            commands::query::apply_sqlserver_linked_server,
+            commands::query::preview_sqlserver_linked_server_script,
             commands::pl_debug::pl_debug_bootstrap,
             commands::pl_debug::pl_debug_inspect,
             commands::pl_debug::pl_debug_compile,
@@ -3410,6 +3421,8 @@ pub fn run() {
             commands::mq_cmd::mq_update_partitions,
             #[cfg(feature = "mq-admin")]
             commands::mq_cmd::mq_get_topic_stats,
+            #[cfg(feature = "mq-admin")]
+            commands::mq_cmd::mq_get_topic_message_counts,
             #[cfg(feature = "mq-admin")]
             commands::mq_cmd::mq_get_topic_internal_stats,
             #[cfg(feature = "mq-admin")]

@@ -18,6 +18,7 @@ import { resolveTableDefaultSort, applyTableDefaultSortResult } from "@/lib/tabl
 import { physicalTablePrimaryKeys, postgresTupleLocatorUnsupportedEngine, shouldIncludeSyntheticRowId } from "@/lib/table/tableEditing";
 import { markRowIdLocatorUnsupported, rowIdLocatorTableKey, rowIdLocatorUnsupported, shouldKeepRowIdLocatorDisabled, shouldRetryWithoutRowIdLocator } from "@/lib/table/tableRowIdSupport";
 import { tableOpenPageLimit } from "@/lib/table/tableOpenPageLimit";
+import { sqlServerEditTopRowsPageLimit } from "@/lib/table/sqlServerTopRows";
 import { tableDataLargeValuePreviewOptions } from "@/lib/dataGrid/dataGridLargeValues";
 import { canActivateExistingDataTableTab } from "@/lib/tabs/dataTabActivation";
 import { beginDataTabNavigation, endDataTabNavigation, isCurrentDataTabNavigation } from "@/lib/tabs/dataTabNavigationGeneration";
@@ -37,7 +38,7 @@ export function useSidebarDataOpenRuntime() {
   const settingsStore = useSettingsStore();
   const tunnelProfileStore = useTunnelProfileStore();
 
-  async function openData(node: TreeNode, request?: SidebarDataOpenRequest, openMode: DataTabOpenMode = "default", options: NavigationOpenOptions & { reuseMode?: DataTabReuseMode; revealColumn?: string } = {}) {
+  async function openData(node: TreeNode, request?: SidebarDataOpenRequest, openMode: DataTabOpenMode = "default", options: NavigationOpenOptions & { reuseMode?: DataTabReuseMode; revealColumn?: string; pageLimit?: number } = {}) {
     if (options.isCurrent?.() === false) return;
     if (!(node.type === "table" || node.type === "view" || node.type === "materialized_view") || !hasNodeDatabaseContext(node)) return;
     const config = connectionStore.getConfig(node.connectionId);
@@ -396,7 +397,7 @@ export function useSidebarDataOpenRuntime() {
       warmTabSessionPool(tabId);
       if (!config) throw new Error("Connection config not found");
 
-      const limit = tableOpenPageLimit(settingsStore.editorSettings.tableOpenPageSize, dataTabTarget);
+      const limit = options.pageLimit === undefined ? tableOpenPageLimit(settingsStore.editorSettings.tableOpenPageSize, dataTabTarget) : sqlServerEditTopRowsPageLimit(options.pageLimit);
       const defaultSortMode = settingsStore.editorSettings.tableOpenSortMode ?? "none";
       const shouldRefreshTableMeta = !cachedTableMeta;
       // Dameng metadata calls must remain serialized behind the table query.

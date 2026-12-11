@@ -3,7 +3,7 @@ import { createApp, defineComponent, h, nextTick, reactive } from "vue";
 import { createPinia, setActivePinia } from "pinia";
 import { createI18n } from "vue-i18n";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { QueryResult, QueryTab } from "@/types/database";
+import type { QueryResult, QueryTab, TabOutputView } from "@/types/database";
 
 vi.mock("@/components/editor/QueryEditor.vue", () => ({ default: { render: () => null } }));
 vi.mock("@/components/transfer/QueryResultTransferDialog.vue", () => ({ __esModule: true, default: { render: () => null } }));
@@ -27,7 +27,7 @@ async function mountResults(results: QueryResult[], activeIndex: number) {
   useConnectionStore().connections = [connection];
   const tab = reactive<QueryTab>({ id: "query", title: "Query", connectionId: connection.id, database: "app", mode: "query", sql: "EXEC demo", isExecuting: false, results, result: results[activeIndex], activeResultIndex: activeIndex });
   useQueryStore().tabs.push(tab);
-  const state = reactive({ view: "result" as "result" | "messages" });
+  const state = reactive({ view: "result" as TabOutputView });
   const host = document.createElement("div");
   document.body.appendChild(host);
   const app = createApp(
@@ -37,9 +37,10 @@ async function mountResults(results: QueryResult[], activeIndex: number) {
           activeTab: tab,
           activeConnection: connection,
           activeOutputView: state.view,
-          executableSql: "",
+          hasExecutableSql: false,
           formatSqlRequest: null,
           compressSqlRequest: null,
+          keywordCaseRequest: null,
           selectedSql: "",
           cursorPos: 0,
           resultOnly: true,
@@ -71,6 +72,34 @@ describe("SQL Server messages in the result surface", () => {
     expect(host.textContent).toContain("before notice");
     expect(host.textContent).toContain("after notice");
     expect(host.textContent).not.toContain("real data");
+  });
+
+  it("shows loaded SQL Server rows as text across result sets and excludes internal key columns", async () => {
+    const first = {
+      ...data,
+      columns: ["hidden", "a", "b"],
+      rows: [
+        [17, null, "x\ty"],
+        [22, "", "two\nlines"],
+      ],
+      hidden_column_indexes: [0],
+      has_more: true,
+    };
+    const second = { ...data, columns: ["label"], rows: [["<example>"]] };
+    const { host, state } = await mountResults([first, message, second], 0);
+    state.view = "messages";
+    await nextTick();
+    host.querySelector<HTMLButtonElement>('button[aria-label="tabs.resultText"]')!.click();
+    await nextTick();
+    const text = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="tabs.resultText"]')!;
+    expect(text().value).toBe('a\tb\n\\N\t"x\ty"\n\t"two\nlines"');
+    expect(text().readOnly).toBe(true);
+    expect(host.textContent).toContain("tabs.loadedResultText");
+    host.querySelectorAll<HTMLButtonElement>(".result-set-scroll button")[1]!.click();
+    await nextTick();
+    expect(state.view).toBe("text");
+    expect(text().value).toBe("label\n<example>");
+    expect(host.textContent).not.toContain("tabs.loadedResultText");
   });
 
   it.each([false, true])("redirects restored message output without a fake grid (mixed=%s)", async (mixed) => {

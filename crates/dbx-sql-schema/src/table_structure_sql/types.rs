@@ -344,6 +344,58 @@ pub struct TableStructureSqlOptions {
     pub oracle_foreign_key_changes: Option<Vec<OracleForeignKeyChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_constraint_changes: Option<Vec<OracleConstraintChange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_server_constraints: Option<SqlServerConstraints>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlServerConstraints {
+    pub baseline: Option<SqlServerConstraintBaseline>,
+    pub changes: Vec<SqlServerConstraintChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlServerConstraintBaseline {
+    pub database: String,
+    pub schema: String,
+    pub table_name: String,
+    pub table_id: i32,
+    pub modified: String,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlServerConstraintChange {
+    pub original: Option<SqlServerConstraintSource>,
+    pub target: Option<SqlServerConstraintDefinition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlServerConstraintSource {
+    pub object_id: i32,
+    pub rebuildable: bool,
+    #[serde(default)]
+    pub referenced: bool,
+    pub definition: SqlServerConstraintDefinition,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlServerConstraintDefinition {
+    pub name: String,
+    #[serde(flatten)]
+    pub body: SqlServerConstraintBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum SqlServerConstraintBody {
+    Check { expression: String },
+    Unique { columns: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -623,11 +675,13 @@ pub struct TableStructureSqlPlan {
     pub trigger_operations: Vec<OracleTriggerStructureOperation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_trigger_contract: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_server_constraint_contract: Option<u8>,
 }
 
 impl From<TableStructureSqlResult> for TableStructureSqlPlan {
     fn from(sql: TableStructureSqlResult) -> Self {
-        Self { sql, trigger_operations: Vec::new(), oracle_trigger_contract: None }
+        Self { sql, trigger_operations: Vec::new(), oracle_trigger_contract: None, sql_server_constraint_contract: None }
     }
 }
 

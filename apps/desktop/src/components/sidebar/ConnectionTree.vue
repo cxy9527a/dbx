@@ -935,7 +935,7 @@ const filteredNodes = computed(() => {
     regexMode: regexMode.value,
     matchMode: searchMatchMode.value,
     searchExpandedIds: searchExpandedIds.value,
-    resolveLabel: (node: TreeNode) => (node.type === "nacos-access-control" ? t("nacos.accessControlSidebarLabel") : node.label),
+    resolveLabel: (node: TreeNode) => (node.type === "nacos-access-control" || node.type.startsWith("sqlserver-agent") ? sidebarTreeDisplayLabel(node, t) : node.label),
   };
   // Dotted text can also be a literal part of a connection name, such as an IP address.
   const literalConnectionMatches = qualified && (!searchableNodeTypes.value || searchableNodeTypes.value.has("connection")) ? filterSidebarTree(nodes, deferredSearchQuery.value, searchCollapsedIds.value, connectionSearchNodeTypes, treeSearchOptions) : [];
@@ -2737,7 +2737,8 @@ function openSidebarOracleDatabaseLinks(node: TreeNode) {
 }
 
 function openSidebarProcedure(node: TreeNode) {
-  if (node.type !== "procedure" || !node.connectionId || !hasTreeNodeDatabaseContext(node)) return;
+  if (!node.connectionId || !hasTreeNodeDatabaseContext(node)) return;
+  if (node.type !== "procedure" && !(node.type === "function" && effectiveDatabaseTypeForConnection(store.getConfig(node.connectionId)) === "sqlserver")) return;
   beginSidebarAction();
   sidebarProcedureTarget.value = createSidebarActionTarget(node);
   sidebarProcedureOpen.value = true;
@@ -3778,7 +3779,8 @@ defineExpose({
       :database="sidebarProcedureTarget.database"
       :database-type="effectiveDatabaseTypeForConnection(store.getConfig(sidebarProcedureTarget.connectionId))"
       :schema="sidebarProcedureTarget.schema"
-      :routine-name="sidebarProcedureTarget.label"
+      :routine-name="sidebarProcedureTarget.objectName || sidebarProcedureTarget.label"
+      :routine-kind="sidebarProcedureTarget.type === 'function' ? 'function' : 'procedure'"
       @open-sql="openSidebarProcedureSql"
       @execute="executeSidebarProcedureSql"
     />

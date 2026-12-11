@@ -83,6 +83,7 @@ export interface SavedOpenTab {
   whereInput?: string;
   pinned?: boolean;
   mode?: QueryTab["mode"];
+  sqlServerAgentView?: QueryTab["sqlServerAgentView"];
   pluginWorkbench?: QueryTab["pluginWorkbench"];
   pluginFilesystem?: QueryTab["pluginFilesystem"];
   autoCommit?: boolean;
@@ -183,7 +184,7 @@ function restoredEditorViewport(tab: SavedOpenTab): QueryTab["editorViewport"] {
   };
 }
 
-const TAB_OUTPUT_VIEWS = new Set<TabOutputView>(["result", "graph", "summary", "explain", "chart", "messages", "profile"]);
+const TAB_OUTPUT_VIEWS = new Set<TabOutputView>(["result", "text", "graph", "summary", "explain", "chart", "messages", "profile"]);
 
 function restoredTabUiState(tab: SavedOpenTab): QueryTab["uiState"] {
   const activeOutputView = tab.uiState?.activeOutputView;
@@ -267,6 +268,7 @@ export function serializeOpenTabs(tabs: QueryTab[]): SavedOpenTab[] {
       ...(tab.whereInput !== undefined ? { whereInput: tab.whereInput } : {}),
       pinned: tab.pinned,
       mode: tab.mode,
+      ...(tab.mode === "sqlserver-agent" && tab.sqlServerAgentView ? { sqlServerAgentView: tab.sqlServerAgentView } : {}),
       ...(tab.pluginWorkbench ? { pluginWorkbench: tab.pluginWorkbench } : {}),
       ...(tab.pluginFilesystem ? { pluginFilesystem: tab.pluginFilesystem } : {}),
       ...(tab.mode === "query" && tab.autoCommit !== undefined ? { autoCommit: tab.autoCommit } : {}),

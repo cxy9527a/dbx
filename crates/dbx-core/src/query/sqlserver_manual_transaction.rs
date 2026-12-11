@@ -409,6 +409,7 @@ pub async fn execute(
     schema: Option<&str>,
     options: ManualTransactionExecutionOptions,
 ) -> Result<Vec<ExecuteMultiResult>, String> {
+    crate::sql::validate_sqlserver_go_counts(sql)?;
     let batches = split_sql_batches(sql);
     if batches.iter().any(|batch| db::sqlserver::manual_transaction_control_conflict(batch)) {
         return Err(failure(
@@ -483,8 +484,14 @@ pub async fn execute(
             None
         };
     let agent_transport = matches!(&*conn, TxnConnection::Agent { .. });
+    let mut statistics_session_lost = false;
     let run = async {
         let mut results = Vec::new();
+        if agent_transport && options.sql_server_statistics {
+            return Ok(vec![ExecuteMultiResult::execution_error(error_query_result(
+                "Verified IO/TIME statistics are unavailable with this JDBC driver".into(),
+            ))]);
+        }
         for batch in &batches {
             let rewritten = sql_for_execution_context_with_identifier_quote(
                 Some(DatabaseType::SqlServer),
@@ -495,12 +502,30 @@ pub async fn execute(
             match &mut *conn {
                 TxnConnection::SqlServer { client: Some(client), .. } => {
                     let mut client = client.lock().await;
-                    let batch_results = db::sqlserver::execute_simple_batch_with_max_rows_metadata(
-                        &mut client,
-                        &rewritten,
-                        options.max_rows,
-                    )
-                    .await?;
+                    let batch_results = if options.sql_server_statistics {
+                        match db::sqlserver::execute_statistics_batch(&mut client, &rewritten, options.max_rows).await {
+                            Ok(items) => items,
+                            Err(error @ db::sqlserver::StatisticsError::Unavailable(_)) => {
+                                // A rejected probe did not start the user batch. Keep prior committable work.
+                                require_native_transaction(&mut client).await?;
+                                results
+                                    .push(ExecuteMultiResult::execution_error(error_query_result(error.to_string())));
+                                break;
+                            }
+                            Err(error) => {
+                                statistics_session_lost =
+                                    matches!(error, db::sqlserver::StatisticsError::SessionLost(_));
+                                return Err(error.to_string());
+                            }
+                        }
+                    } else {
+                        db::sqlserver::execute_simple_batch_with_max_rows_metadata(
+                            &mut client,
+                            &rewritten,
+                            options.max_rows,
+                        )
+                        .await?
+                    };
                     results.extend(sqlserver_batch_results(batch_results));
                     require_native_transaction(&mut client).await?;
                 }
@@ -593,7 +618,8 @@ pub async fn execute(
         Err(error) => {
             // Interrupted streams are poisoned: never send ROLLBACK through
             // unread TDS packets. Detaching closes this exact dedicated session.
-            let interrupted = token.is_cancelled()
+            let interrupted = statistics_session_lost
+                || token.is_cancelled()
                 || metadata.lifecycle.cancellation().is_cancelled()
                 || error.contains("DBX_MANUAL_TRANSACTION_STATE_LOST")
                 || error.contains("count=0")
@@ -1006,6 +1032,17 @@ for line in sys.stdin:
         assert!(state.transaction_sessions.read().await.contains_key(&id));
         finish(&state, &id, false).await.unwrap();
         assert!(!state.transaction_sessions.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn statistics_unavailable_on_jdbc_keeps_the_transaction_and_never_dispatches_sql() {
+        let (state, id, dir) = mock_session(false, false).await;
+        let options = ManualTransactionExecutionOptions { sql_server_statistics: true, ..Default::default() };
+        let results = execute(&state, &id, "SELECT 1", "db", None, options).await.unwrap();
+        assert!(results[0].execution_error && results[0].result.rows[0][0].as_str().unwrap().contains("JDBC"));
+        assert!(!events(&dir).iter().any(|e| e["method"] == "execute_query"));
+        execute(&state, &id, "SELECT 2", "db", None, Default::default()).await.unwrap();
+        finish(&state, &id, false).await.unwrap();
     }
 
     #[tokio::test]

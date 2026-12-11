@@ -10,7 +10,7 @@ export type ActiveTabSidebarTarget =
   | {
       type: "management";
       connectionId: string;
-      nodeType: "user-admin" | "xugu-user-admin" | "dameng-users" | "dameng-roles" | "dameng-job-admin" | "database-job-admin";
+      nodeType: "user-admin" | "xugu-user-admin" | "dameng-users" | "dameng-roles" | "dameng-job-admin" | "database-job-admin" | "sqlserver-agent-jobs" | "sqlserver-agent-activity";
     }
   | {
       type: "table";
@@ -124,6 +124,10 @@ export function findSidebarConnectionNode(nodes: readonly TreeNode[], connection
 
 export function activeTabSidebarTarget(tab: QueryTab | undefined | null): ActiveTabSidebarTarget | null {
   if (!tab) return null;
+
+  if (tab.mode === "sqlserver-agent" && tab.connectionId) {
+    return { type: "management", connectionId: tab.connectionId, nodeType: tab.sqlServerAgentView === "activity" ? "sqlserver-agent-activity" : "sqlserver-agent-jobs" };
+  }
 
   const managementNodeTypes = {
     users: "user-admin",
@@ -513,8 +517,8 @@ export function expandSidebarLocatePath(path: readonly TreeNode[], canToggleLoad
   for (let index = 0; index < path.length; index++) {
     const node = path[index]!;
     const next = path[index + 1];
-    const runtimeSqlAncestor = (node.type === "saved-sql-root" || node.type === "saved-sql-folder") && !!next && !!node.children?.some((child) => child.id === next.id);
+    const runtimeAncestor = (node.type === "sqlserver-agent" || node.type === "saved-sql-root" || node.type === "saved-sql-folder") && !!next && !!node.children?.some((child) => child.id === next.id);
     // Keep unloaded table/collection leaves collapsed: their columns were not fetched.
-    if (!node.isExpanded && (runtimeSqlAncestor || canToggleLoaded(node))) node.isExpanded = true;
+    if (!node.isExpanded && (runtimeAncestor || canToggleLoaded(node))) node.isExpanded = true;
   }
 }

@@ -74,6 +74,7 @@ async fn live_postgres_concurrent_index_builds_valid_index() {
         primary_key_change: None,
         oracle_foreign_key_changes: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
     });
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     assert_eq!(
@@ -215,6 +216,7 @@ async fn live_postgres_partitioned_parent_concurrent_request_rejected() {
         primary_key_change: None,
         oracle_foreign_key_changes: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
     });
     assert_eq!(
         result.warnings,

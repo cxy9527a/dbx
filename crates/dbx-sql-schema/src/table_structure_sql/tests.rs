@@ -200,6 +200,7 @@ fn structure_change_options(
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     }
 }
@@ -1047,6 +1048,7 @@ fn index_change_options(
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     }
 }
@@ -1142,6 +1144,7 @@ fn builds_mysql_column_and_index_changes() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -1653,6 +1656,7 @@ fn builds_xugu_type_change_with_native_syntax() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -1941,6 +1945,7 @@ fn builds_mysql_unsigned_integer_column_with_length_before_attribute() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -1986,6 +1991,7 @@ fn doris_table_editor_renames_column_without_mysql_change_syntax() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2141,6 +2147,7 @@ fn dameng_integer_column_omits_mysql_display_width() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2193,6 +2200,7 @@ fn builds_highgo_foreign_key_changes_with_postgres_syntax() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2279,6 +2287,7 @@ fn builds_informix_column_and_index_changes() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2345,6 +2354,7 @@ fn oracle_does_not_generate_drop_sql_for_all_columns() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2427,6 +2437,7 @@ fn oracle_create_table_places_default_before_not_null() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2503,6 +2514,7 @@ fn oracle_create_table_preserves_character_length_units() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2548,6 +2560,7 @@ fn oracle_create_table_uses_unquoted_identifiers_for_new_objects() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2594,6 +2607,7 @@ fn oracle_create_table_leaves_uppercase_regular_identifier_unquoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2639,6 +2653,7 @@ fn oracle_create_table_quotes_special_and_reserved_identifiers() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2687,6 +2702,7 @@ fn oracle_create_table_distinguishes_new_and_referenced_foreign_key_identifiers(
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2736,6 +2752,7 @@ fn oracle_create_table_extracts_single_line_trigger_source_into_the_body() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2777,6 +2794,7 @@ fn oracle_create_table_warns_instead_of_emitting_an_unparsed_trigger_declaration
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2822,6 +2840,7 @@ fn oracle_existing_quoted_identifiers_keep_exact_spelling() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -2864,6 +2883,7 @@ fn oracle_new_identifier_formatting_does_not_change_other_dialects() {
             primary_key_name: None,
             primary_key_change: None,
             oracle_constraint_changes: None,
+            sql_server_constraints: None,
             oracle_foreign_key_changes: None,
         });
 
@@ -2971,6 +2991,7 @@ fn iris_drop_index_includes_table_name() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3022,6 +3043,7 @@ fn iris_ignores_comment_changes_but_keeps_supported_column_alters() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3114,6 +3136,7 @@ fn oracle_compatible_databases_keep_comment_on_sql() {
             primary_key_name: None,
             primary_key_change: None,
             oracle_constraint_changes: None,
+            sql_server_constraints: None,
             oracle_foreign_key_changes: None,
         });
 
@@ -3158,6 +3181,7 @@ fn mysql_create_index_with_comment() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3201,6 +3225,7 @@ fn manticoresearch_builds_create_table_sql_only() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3254,6 +3279,7 @@ fn manticoresearch_builds_add_and_drop_column_sql() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3335,6 +3361,7 @@ fn gbase8a_uses_limited_mysql_ddl() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3415,6 +3442,7 @@ fn gbase8a_allows_mysql_style_column_reorder() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3466,6 +3494,7 @@ fn gbase8s_uses_informix_ddl_not_mysql() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3509,6 +3538,7 @@ fn gbase_without_driver_profile_still_uses_mysql_ddl() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3554,6 +3584,7 @@ fn manticoresearch_does_not_drop_id_column() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3632,6 +3663,7 @@ fn manticoresearch_warns_when_existing_column_properties_change() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3677,6 +3709,7 @@ fn manticoresearch_ignores_mysql_column_options() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3725,6 +3758,7 @@ fn manticoresearch_builds_text_column_properties() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3765,6 +3799,7 @@ fn manticoresearch_builds_json_secondary_index_property() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3801,6 +3836,7 @@ fn mysql_create_unique_index_with_comment_and_btree() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3839,6 +3875,7 @@ fn mysql_create_functional_index_preserves_key_part_syntax() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3877,6 +3914,7 @@ fn mysql_add_timestamp_column_drops_invalid_precision() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3915,6 +3953,7 @@ fn mysql_add_timestamp_column_preserves_valid_precision() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -3960,6 +3999,7 @@ fn builds_postgres_create_table_with_comments_and_index() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4002,6 +4042,7 @@ fn quotes_expression_like_new_index_columns_without_provenance() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4084,6 +4125,7 @@ fn create_table_trims_table_name_whitespace_for_all_statements() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4131,6 +4173,7 @@ fn warns_for_sqlite_unsafe_column_changes() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4187,6 +4230,7 @@ fn qualifies_attached_sqlite_table_and_index_changes() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4266,6 +4310,7 @@ fn builds_rqlite_changes_with_sqlite_dialect() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4306,6 +4351,7 @@ fn builds_kingbase_add_column_without_column_keyword() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4381,6 +4427,7 @@ fn builds_mysql_column_reorder_statements() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4447,6 +4494,7 @@ fn mysql_add_column_before_existing_column_does_not_reorder_shifted_column() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4520,6 +4568,7 @@ fn mysql_existing_column_reorder_does_not_reorder_columns_shifted_by_prior_move(
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4605,6 +4654,7 @@ fn mysql_moving_first_column_to_end_uses_single_reorder_statement() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4640,6 +4690,7 @@ fn builds_sql_server_quoted_column_and_index_statements() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4681,6 +4732,7 @@ fn sqlserver_strips_mysql_display_width_from_fixed_integer_types() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4716,6 +4768,7 @@ fn sqlserver_strips_scale_from_float() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4751,6 +4804,7 @@ fn sqlserver_preserves_float_mantissa_bits() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -4811,6 +4865,7 @@ fn sqlserver_default_changes_drop_old_constraints_with_isolated_batches() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5038,6 +5093,7 @@ fn sqlserver_unchanged_foreign_key_does_not_warn_when_saving_other_changes() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5078,6 +5134,7 @@ fn sqlserver_add_column_with_identity() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5119,6 +5176,7 @@ fn sqlserver_legacy_column_comment_change_uses_legacy_extended_properties() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5163,6 +5221,7 @@ fn dameng_add_column_with_identity() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5197,6 +5256,7 @@ fn dameng_uppercases_lowercase_column_type() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5238,6 +5298,7 @@ fn dameng_rejects_identity_on_incompatible_type() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5281,6 +5342,7 @@ fn sqlserver_rejects_identity_on_incompatible_type() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5329,6 +5391,7 @@ fn sqlserver_foreign_key_edits_generate_alter_statements() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5386,6 +5449,7 @@ fn sqlserver_unchanged_identity_extra_does_not_mark_existing_column_changed() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5437,6 +5501,7 @@ fn dameng_unchanged_identity_extra_does_not_mark_existing_column_changed() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5701,6 +5766,7 @@ fn dameng_rejects_adding_second_identity_column() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5764,6 +5830,7 @@ fn sqlserver_existing_column_identity_change_warns_without_unchanged_foreign_key
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5806,6 +5873,7 @@ fn builds_duckdb_create_table_statements() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5937,6 +6005,7 @@ fn builds_clickhouse_nullable_comment_and_reorder_statements() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -5994,6 +6063,7 @@ fn builds_h2_schema_qualified_existing_column_statements() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -7266,6 +7336,7 @@ fn mysql_create_table_with_auto_increment() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -7304,6 +7375,7 @@ fn mysql_create_table_keeps_column_charset_collation_and_comment() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -7346,6 +7418,7 @@ fn mysql_compatible_databases_do_not_emit_mysql_column_charset_clauses() {
             primary_key_name: None,
             primary_key_change: None,
             oracle_constraint_changes: None,
+            sql_server_constraints: None,
             oracle_foreign_key_changes: None,
         });
 
@@ -7385,6 +7458,7 @@ fn mysql_create_table_with_on_update_current_timestamp() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -7700,6 +7774,7 @@ fn postgres_create_table_with_identity() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -7939,6 +8014,7 @@ fn dameng_create_table_with_identity() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -7976,6 +8052,7 @@ fn dameng_create_table_preserves_character_length_units() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8021,6 +8098,7 @@ fn dameng_alter_column_preserves_character_length_unit() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8066,6 +8144,7 @@ fn dameng_rename_column_uses_alter_column_rename_to() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8115,6 +8194,7 @@ fn dameng_rejects_multiple_identity_columns() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8154,6 +8234,7 @@ fn dameng_rejects_zero_identity_increment() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8194,6 +8275,7 @@ fn sqlserver_create_table_with_identity() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8229,6 +8311,7 @@ fn mysql_quotes_datetime_literal_default() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8264,6 +8347,7 @@ fn mysql_does_not_quote_current_timestamp() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8300,6 +8384,7 @@ fn mysql_does_not_quote_temporal_function_with_parens() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8335,6 +8420,7 @@ fn mysql_date_literal_default_is_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8370,6 +8456,7 @@ fn mysql_time_literal_default_is_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8405,6 +8492,7 @@ fn non_temporal_types_are_not_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8544,6 +8632,7 @@ fn builds_mysql_foreign_key_changes() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8584,6 +8673,7 @@ fn builds_mysql_composite_foreign_key() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8627,6 +8717,7 @@ fn builds_oracle_foreign_key_with_supported_actions() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8674,6 +8765,7 @@ fn builds_oracle_foreign_key_replacement() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8721,6 +8813,7 @@ fn builds_mysql_trigger_changes() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8758,6 +8851,7 @@ fn builds_sqlserver_trigger_with_multiple_events() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8812,6 +8906,7 @@ fn rebuilds_changed_sqlserver_trigger_from_complete_metadata_source() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8860,6 +8955,7 @@ fn sqlserver_trigger_edit_restores_disabled_state() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8914,6 +9010,7 @@ fn unchanged_postgres_trigger_does_not_block_column_rename() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8955,6 +9052,7 @@ fn changed_postgres_trigger_remains_unsupported() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -8990,6 +9088,7 @@ fn trigger_change_sql(
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     })
 }
@@ -9228,6 +9327,7 @@ fn allows_editing_existing_oracle_trigger() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9264,6 +9364,7 @@ fn builds_oracle_statement_trigger_without_row_clause() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9311,6 +9412,7 @@ fn drops_existing_oracle_trigger_without_reconstructing_it() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9342,6 +9444,7 @@ fn rejects_unsupported_oracle_compound_trigger_shape() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9377,6 +9480,7 @@ fn mysql_varchar_default_is_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9413,6 +9517,7 @@ fn mysql_char_default_is_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9450,6 +9555,7 @@ fn mysql_text_default_is_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9485,6 +9591,7 @@ fn mysql_enum_default_is_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9520,6 +9627,7 @@ fn mysql_int_default_is_not_quoted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9665,6 +9773,7 @@ fn mysql_character_column_add_with_charset_collation() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9790,6 +9899,7 @@ fn mysql_numeric_column_omits_charset_collation_in_column_definition() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9843,6 +9953,7 @@ fn mysql_numeric_column_ignores_charset_collation_in_change_detection() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9891,6 +10002,7 @@ fn mysql_character_column_detects_charset_collation_change() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -9944,6 +10056,7 @@ fn mysql_character_column_preserves_charset_collation_on_other_change() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -10030,6 +10143,7 @@ fn mysql_inherited_column_charset_is_omitted_from_generated_ddl() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -10084,6 +10198,7 @@ fn mysql_explicit_column_charset_survives_the_table_default_comparison() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -10139,6 +10254,7 @@ fn mysql_inherited_column_charset_does_not_register_as_a_change() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -10187,6 +10303,7 @@ fn mysql_collation_switched_away_from_the_table_default_is_emitted() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -10240,6 +10357,7 @@ fn mysql_column_charset_switched_to_the_table_default_drops_the_clause() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -10290,6 +10408,7 @@ fn mysql_column_charset_is_kept_when_the_table_default_is_unknown() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -10335,6 +10454,7 @@ fn mysql_create_table_omits_inherited_column_charset() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11049,6 +11169,7 @@ fn mysql_create_table_with_generated_column() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
         foreign_table: false,
     });
@@ -11100,6 +11221,7 @@ fn oscar_create_table_with_primary_key_and_comments() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11308,6 +11430,7 @@ fn oscar_drop_index_with_schema_qualifier() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11339,6 +11462,7 @@ fn oscar_table_comment_uses_comment_on_table() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11432,6 +11556,7 @@ fn postgres_partitioned_parent_concurrent_request_rejected() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11473,6 +11598,7 @@ fn postgres_partitioned_parent_plain_index_unchanged() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11526,6 +11652,7 @@ fn postgres_create_table_partitioned_concurrent_request_rejected() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11663,6 +11790,7 @@ fn postgres_create_table_concurrent_index() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -11802,6 +11930,7 @@ fn gaussdb_m_options(columns: Vec<EditableStructureColumn>) -> TableStructureSql
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     }
 }
@@ -12050,6 +12179,7 @@ fn gaussdb_m_rebuild_index_unchanged_type_does_not_rebuild() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     };
     let result = build_table_structure_change_sql(options);
@@ -12107,6 +12237,7 @@ fn mysql_create_table_nullable_timestamp_without_default_gets_explicit_null() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -12146,6 +12277,7 @@ fn mysql_create_table_nullable_timestamp_with_default_still_gets_explicit_null()
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -12183,6 +12315,7 @@ fn mysql_create_table_nullable_datetime_does_not_gain_null_keyword() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 
@@ -12220,6 +12353,7 @@ fn mysql_add_column_nullable_timestamp_without_default_gets_explicit_null() {
         primary_key_name: None,
         primary_key_change: None,
         oracle_constraint_changes: None,
+        sql_server_constraints: None,
         oracle_foreign_key_changes: None,
     });
 

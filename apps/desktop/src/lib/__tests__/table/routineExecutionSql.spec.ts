@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildProcedureExecutionSqlFromValues } from "@/lib/table/routineExecutionSql";
+import { buildProcedureExecutionSqlFromValues, buildSqlServerFunctionExecutionSql } from "@/lib/table/routineExecutionSql";
+import { sqlServerFunctionDefaultOrdinals, sqlServerFunctionKindFromObjectType, sqlServerFunctionKindSql } from "@/lib/table/sqlServerFunctionKind";
 import { routineParametersFromResult, routineParametersQuery, supportsRoutineParameterMetadata, xuguRoutineMetadataFromDefinition } from "@/lib/table/routineParameters";
 import type { QueryResult } from "@/types/database";
 
@@ -83,7 +84,9 @@ describe("SQL Server routine execution SQL", () => {
       ],
     });
 
-    expect(sql).toBe(["DECLARE @dbx_output_2 varchar(128);", "EXEC [dbo].[Sys_CreatePrimaryKeyValue] @tableName = 'users', @returnValue = @dbx_output_2 OUTPUT;", "SELECT @dbx_output_2 AS [returnValue];"].join("\n"));
+    expect(sql).toBe(
+      ["DECLARE @dbx_output_2 varchar(128);", "DECLARE @dbx_return_value int;", "EXEC @dbx_return_value = [dbo].[Sys_CreatePrimaryKeyValue] @tableName = 'users', @returnValue = @dbx_output_2 OUTPUT;", "SELECT @dbx_return_value AS [Return Value], @dbx_output_2 AS [returnValue];"].join("\n"),
+    );
   });
 
   it("initializes INOUT parameters and keeps numeric values unquoted", () => {
@@ -94,7 +97,7 @@ describe("SQL Server routine execution SQL", () => {
       parameters: [{ name: "@amount", dataType: "decimal(18,4)", mode: "INOUT", ordinal: 1, value: "12.5000" }],
     });
 
-    expect(sql).toBe(["DECLARE @dbx_output_1 decimal(18,4) = 12.5000;", "EXEC [dbo].[adjust_amount] @amount = @dbx_output_1 OUTPUT;", "SELECT @dbx_output_1 AS [amount];"].join("\n"));
+    expect(sql).toBe(["DECLARE @dbx_output_1 decimal(18,4) = 12.5000;", "DECLARE @dbx_return_value int;", "EXEC @dbx_return_value = [dbo].[adjust_amount] @amount = @dbx_output_1 OUTPUT;", "SELECT @dbx_return_value AS [Return Value], @dbx_output_1 AS [amount];"].join("\n"));
   });
 
   it("preserves IN parameters and omission of requested defaults", () => {
@@ -108,11 +111,12 @@ describe("SQL Server routine execution SQL", () => {
       ],
     });
 
-    expect(sql).toBe("EXEC [dbo].[refresh_cache] @scope = 'all';");
+    expect(sql).toBe("DECLARE @dbx_return_value int;\nEXEC @dbx_return_value = [dbo].[refresh_cache] @scope = 'all';\nSELECT @dbx_return_value AS [Return Value];");
   });
 
   it("keeps no-parameter procedures valid and ignores RETURN metadata", () => {
-    expect(buildProcedureExecutionSqlFromValues({ databaseType: "sqlserver", schema: "dbo", routineName: "ping", parameters: [] })).toBe("EXEC [dbo].[ping];");
+    const expected = "DECLARE @dbx_return_value int;\nEXEC @dbx_return_value = [dbo].[ping];\nSELECT @dbx_return_value AS [Return Value];";
+    expect(buildProcedureExecutionSqlFromValues({ databaseType: "sqlserver", schema: "dbo", routineName: "ping", parameters: [] })).toBe(expected);
     expect(
       buildProcedureExecutionSqlFromValues({
         databaseType: "sqlserver",
@@ -120,7 +124,7 @@ describe("SQL Server routine execution SQL", () => {
         routineName: "ping",
         parameters: [{ name: "return_status", dataType: "int", mode: "RETURN", ordinal: 0, value: "" }],
       }),
-    ).toBe("EXEC [dbo].[ping];");
+    ).toBe(expected);
   });
 
   it("preserves SQL Server declaration lengths, MAX, and decimal precision", () => {

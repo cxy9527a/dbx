@@ -92,7 +92,13 @@ export function getTreeNodeIconInfo(node: TreeNode): TreeNodeIconInfo | null {
       return { icon: UsersRound, colorClass: "text-primary" };
     case "xugu-user-admin":
     case "sqlserver-security":
+    case "sqlserver-database-security":
       return { icon: ShieldCheck, colorClass: "text-primary" };
+    case "sqlserver-agent-jobs":
+      return { icon: Clock, colorClass: "text-primary" };
+    case "sqlserver-agent-activity":
+      return { icon: Gauge, colorClass: "text-primary" };
+    case "sqlserver-agent":
     case "sqlserver-logins":
     case "sqlserver-roles":
       return { icon: node.isExpanded ? FolderOpen : FolderClosed, colorClass: "text-amber-500" };
@@ -101,7 +107,10 @@ export function getTreeNodeIconInfo(node: TreeNode): TreeNodeIconInfo | null {
     case "sqlserver-role":
       return { icon: UsersRound, colorClass: "text-primary" };
     case "dameng-users":
+    case "sqlserver-database-users":
       return { icon: UsersRound, colorClass: "text-primary" };
+    case "sqlserver-database-roles":
+      return { icon: Key, colorClass: "text-amber-500" };
     case "dameng-roles":
       return { icon: ShieldCheck, colorClass: "text-primary" };
     case "redis-db":

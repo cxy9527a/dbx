@@ -572,6 +572,10 @@ export async function testConnectionWithInfo(config: ConnectionConfig): Promise<
   return normalizeConnectionTestResult(await response.json(), config);
 }
 
+export async function changeExpiredPassword(config: ConnectionConfig, newPassword: string): Promise<void> {
+  await post("/api/connection/change-expired-password", { config, new_password: newPassword });
+}
+
 // ---------------------------------------------------------------------------
 // Salesforce OAuth (browser redirect + device-code flows)
 // ---------------------------------------------------------------------------
@@ -1737,6 +1741,46 @@ export async function applySqlServerSecurity(connectionId: string, request: impo
   return response.json();
 }
 
+export async function getSqlServerAgentOverview(connectionId: string): Promise<import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentOverview> {
+  return get(`/api/query/sqlserver-agent/overview?${qs({ connection_id: connectionId })}`);
+}
+
+export async function getSqlServerAgentCatalog(connectionId: string, kind: import("@/lib/sqlserver/sqlServerAgent").AgentCatalog): Promise<import("@/lib/sqlserver/sqlServerAgent").AgentCatalogResult> {
+  return get(`/api/query/sqlserver-agent/catalog?${qs({ connection_id: connectionId, kind })}`);
+}
+
+export async function getSqlServerAgentJob(connectionId: string, jobId: string): Promise<import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentJobDetail> {
+  return get(`/api/query/sqlserver-agent/job?${qs({ connection_id: connectionId, job_id: jobId })}`);
+}
+
+export async function getSqlServerLinkedServerDetails(connectionId: string, server: string): Promise<import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerDetails> {
+  return get(`/api/query/sqlserver-linked-server/details?${qs({ connection_id: connectionId, server })}`);
+}
+
+export async function testSqlServerLinkedServer(connectionId: string, server: string): Promise<import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerTest> {
+  const response = await fetch(apiUrl("/api/query/sqlserver-linked-server/test"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ connectionId, server }) });
+  if (!response.ok) throw new Error("SQL Server linked server test response was not received");
+  return response.json();
+}
+
+export async function applySqlServerAgent(connectionId: string, request: import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentRequest): Promise<import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentOutcome> {
+  const response = await fetch(apiUrl("/api/query/sqlserver-agent/apply"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ connectionId, request }) });
+  if (!response.ok) throw new Error("SQL Server Agent response was not received");
+  return response.json();
+}
+
+export async function applySqlServerLinkedServer(connectionId: string, request: import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerRequest): Promise<import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerOutcome> {
+  const response = await fetch(apiUrl("/api/query/sqlserver-linked-server/apply"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ connectionId, request }) });
+  if (!response.ok) throw new Error("SQL Server linked server response was not received");
+  return response.json();
+}
+
+export async function previewSqlServerLinkedServerScript(request: import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerRequest): Promise<string> {
+  const response = await fetch(apiUrl("/api/query/sqlserver-linked-server/script"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ request }) });
+  if (!response.ok) throw new Error("SQL Server linked server script response was not received");
+  return response.json();
+}
+
 export async function executeQuery(
   connectionId: string,
   database: string,
@@ -1815,7 +1859,7 @@ export async function executeMulti(
     timeoutSecs?: number;
     useTransaction?: boolean;
     continueOnError?: boolean;
-    executionMode?: "simple";
+    executionMode?: "simple" | "sql_server_statistics";
     /** MySQL auto-commit tabs: keep a transaction the user opened explicitly
      *  (`BEGIN` / `START TRANSACTION`) open across executions until COMMIT /
      *  ROLLBACK instead of rolling it back when the batch ends. */
@@ -1874,7 +1918,7 @@ export async function executeMultiWithProgress(
     timeoutSecs?: number;
     useTransaction?: boolean;
     continueOnError?: boolean;
-    executionMode?: "simple";
+    executionMode?: "simple" | "sql_server_statistics";
     preserveExplicitTransaction?: boolean;
     /** Oracle SQL editor: fail a statement whose PL/SQL object stays INVALID. */
     reportCompilationErrors?: boolean;
@@ -2044,6 +2088,7 @@ export async function executeInManualTransaction(
   _boundStatements?: BlobBoundStatement[],
   _deferLobs?: boolean,
   _reportCompilationErrors?: boolean,
+  _sqlServerStatistics?: boolean,
 ): Promise<QueryResult[]> {
   throw new Error("Manual transaction management is only available in the desktop app.");
 }

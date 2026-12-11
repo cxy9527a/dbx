@@ -8,11 +8,13 @@ import { Dialog, DialogFooter, DialogHeader, DialogScrollContent, DialogTitle } 
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import SqlServerBackupSchedule from "./SqlServerBackupSchedule.vue";
 import SqlServerFilePicker from "./SqlServerFilePicker.vue";
 import * as api from "@/lib/backend/api";
 import { formatError } from "@/lib/backend/errorUtils";
 import { uuid } from "@/lib/common/utils";
 import { executeWithProductionContextGuard } from "@/lib/database/productionExecutionGuard";
+import { guardRestoreMediaSql, restoreMediaChangedMarker } from "@/lib/database/sqlServerRestoreMediaGuard";
 import {
   alterRestoreAccessSql,
   attachDatabaseSql,
@@ -32,6 +34,10 @@ import {
   backupWithVerificationSql,
   comparableRestorePath,
   guardBackupDiskMedia,
+  guardRestoreTargetSql,
+  rememberRestoreTargetSql,
+  skipRecoveredLogSql,
+  restoreTargetChangedMarker,
   defaultBackupFileName,
   finalizeRestoreSql,
   inspectPrimaryFileSql,
@@ -40,12 +46,13 @@ import {
   isBackupExpirationDate,
   isBackupFileName,
   isDiskBackupPath,
-  isRestoreChainCompatible,
   isRestoreFilePath,
   isServerPath,
   joinServerPath,
   legacyBackupDirectorySql,
   planRestoreMoves,
+  planRestoreSelection,
+  restoreSetKey,
   readBackupContents,
   readBackupDatabases,
   readBackupDevices,
@@ -60,7 +67,9 @@ import {
   readPrimaryFiles,
   readRestoreFileOwners,
   readRestoreFiles,
+  readRestoreDeviceHeader,
   readRestoreHeader,
+  readRestoreMediaLabel,
   readRestoreTarget,
   readServerFileStatus,
   recoverRestoreAccessSql,
@@ -72,6 +81,7 @@ import {
   restoreTargetSql,
   splitServerPath,
   type AttachFile,
+  type BackupComponent,
   type BackupDevice,
   type BackupFileChoice,
   type BackupMediaIdentity,
@@ -199,6 +209,7 @@ const backupCanAddPopupDevice = computed(() =>
   backupDeviceType.value === "url" ? isAzureBackupUrl(popupValue.value.trim()) && !backupDevices.value.some(({ path }) => path === popupValue.value.trim()) : !!popupValue.value && popupDevices.value.some((device) => backupDeviceKey(device) === popupValue.value),
 );
 const backupPage = ref("general");
+const savedBackupJob = ref("");
 const checkingBackupEncryptors = ref(false);
 const backupFileTrigger = ref<InstanceType<typeof Button>>();
 const backupAddTrigger = ref<InstanceType<typeof Button>>();
@@ -219,24 +230,35 @@ const canRebuildLog = computed(() => attachFiles.value.some(({ kind, path }) => 
 const replace = ref(false);
 const confirmed = ref(false);
 const backupSets = ref<RestoreBackupSet[]>([]);
-const checkedPositions = ref<number[]>([]);
-const selection = computed(() => backupSets.value.filter(({ position }) => checkedPositions.value.includes(position)));
+const restoreSourcePaths = ref<string[]>([]);
+const restoreMedia = new Map<string, Awaited<ReturnType<typeof lookupRestoreMedia>> & { header: string[]; rows: Map<number, readonly unknown[]> }>();
+const restoreReview = ref<Awaited<ReturnType<typeof prepareRestore>>>();
+const checkedSetKeys = ref<string[]>([]);
+const checkedSets = computed(() => backupSets.value.filter((set) => checkedSetKeys.value.includes(restoreSetKey(set))));
+const timedRestore = ref(false);
+const restoreTimeInput = ref("");
+const stopAt = computed(() => (timedRestore.value ? restoreTimeInput.value : undefined));
+const requiresRestoreReview = computed(() => restoreSourcePaths.value.length > 1 || timedRestore.value);
+const planned = computed(() => planRestoreSelection(checkedSets.value, stopAt.value));
+const selection = computed(() => planned.value.sets);
 const selectionError = computed(() => {
   if (!backupSets.value.length) return "";
   if (!backupSets.value.some(({ type }) => type === 1)) return "fullOnly";
-  if (selection.value[0]?.type !== 1) return "fullFirst";
-  if (selection.value.some(({ type, database: name }) => ![1, 2, 5].includes(type) || name !== selection.value[0]?.database)) return "unsupportedSelection";
-  if (selection.value.some(({ identity }) => !identity)) return "replaceBackupChanged";
-  return isRestoreChainCompatible(selection.value) ? "" : "incompatibleRestoreChain";
+  if (restoreSourcePaths.value.length === 1 && checkedSets.value[0]?.type !== 1) return "fullFirst";
+  if (checkedSets.value.some((set) => ![1, 2, 5].includes(set.type) || set.database !== checkedSets.value[0]?.database)) return "unsupportedSelection";
+  if (checkedSets.value.some((set) => !set.identity)) return "replaceBackupChanged";
+  return planned.value.error;
 });
+const appliedOrder = computed(() => new Map(selection.value.map((set, index) => [restoreSetKey(set), index + 1])));
+const manualRestoreTarget = ref(false);
 const restoreTarget = ref<Awaited<ReturnType<typeof lookupRestoreTarget>>>();
 const targetError = ref("");
 const inspecting = ref(false);
 const headerError = ref("");
 const error = ref("");
-const status = ref<"configure" | "running" | "done" | "stopped" | "backupVerifyFailed">("configure");
+const status = ref<"configure" | "running" | "done" | "restoreStaged" | "stopped" | "backupVerifyFailed" | "backupJobSaved">("configure");
 const preparing = ref(false);
-let activeRun: { clientSessionId: string; current?: { executionId: string; transport: ReturnType<typeof api.executeQuery> }; stop?: "close" | "afterStep" } | undefined;
+let activeRun: { connectionId: string; clientSessionId: string; current?: { executionId: string; transport: ReturnType<typeof api.executeQuery> }; stop?: "close" | "afterStep" } | undefined;
 const cancelling = ref(false);
 const recovering = ref(false);
 const stoppedRestoreMessage = ref("");
@@ -244,7 +266,7 @@ const elapsed = ref(0);
 let stopWaiting: (() => void) | undefined;
 let disposed = false;
 
-type PickerField = "main" | "backupDisk" | "dataDirectory" | "logDirectory" | "standbyFile" | "tailLog" | number | { logicalName: string };
+type PickerField = "main" | "addRestore" | "backupDisk" | "dataDirectory" | "logDirectory" | "standbyFile" | "tailLog" | number | { logicalName: string };
 const picker = ref<{ field: PickerField; mode: "backup" | "restore" | "primary" | "data" | "log" | "directory" | "destination"; initialDirectory: string; initialName?: string }>();
 let pickerTrigger: HTMLElement | undefined;
 const defaults = ref({ backup: "", data: "", log: "" });
@@ -257,7 +279,9 @@ const relocateAll = ref(true);
 const restoreOverrides = ref<{ data?: string; log?: string }>({});
 const restoreLocations = computed(() => ({ data: restoreOverrides.value.data ?? defaults.value.data, log: restoreOverrides.value.log ?? defaults.value.log }));
 const restoreFileOverrides = ref(new Map<string, string>());
-const restoreBasePosition = computed(() => (selection.value[0]?.type === 1 ? selection.value[0].position : undefined));
+const restoreBase = computed(() => checkedSets.value.find(({ type }) => type === 1));
+const restoreBasePosition = computed(() => restoreBase.value?.position);
+const restoreBasePath = computed(() => restoreBase.value?.sourcePath);
 const restoreFiles = ref<Awaited<ReturnType<typeof lookupRestoreFiles>>>([]);
 const restoreFilesError = ref("");
 const restoreDestinations = ref(new Map<string, string>());
@@ -279,12 +303,31 @@ let resumeRestore: (() => void) | undefined;
 
 const restorePaths = computed(() => ({ folders: relocateAll.value ? restoreLocations.value : undefined, overrides: restoreFileOverrides.value }));
 const restoreOptions = computed(() => ({
+  stopAt: stopAt.value,
   replace: replace.value,
   recovery: { recovery: recovery.value, standbyFile: standbyFile.value.trim(), keepReplication: keepReplication.value, restrictedUser: restrictedUser.value },
   tailLog: backupTail.value ? { path: tailLogPath.value.trim(), leaveRestoring: tailNoRecovery.value } : undefined,
   closeConnections: closeConnections.value,
   prompt: promptBeforeBackup.value,
 }));
+const restoreInput = computed(() => ({
+  connection: connection.value,
+  connectionId: source.connectionId,
+  name: database.value.trim(),
+  knownTarget: restoreTarget.value,
+  sourcePaths: restoreSourcePaths.value,
+  checked: checkedSets.value,
+  plan: planned.value,
+  paths: restorePaths.value,
+  options: restoreOptions.value,
+}));
+watch(
+  restoreInput,
+  () => {
+    restoreReview.value = undefined;
+  },
+  { flush: "sync" },
+);
 const tailAvailable = computed(() => canBackUpTail(restoreTarget.value));
 const validTailPath = computed(() => isRestoreFilePath(tailLogPath.value.trim()) && isBackupFileName(splitServerPath(tailLogPath.value.trim()).name, "log"));
 
@@ -296,7 +339,14 @@ const canStart = computed(() => {
   if (!isServerPath(file.value)) return false;
   if (source.mode === "restore") {
     return (
-      !!restoreFiles.value.length && !selectionError.value && restoreTarget.value !== undefined && !previewPending.value && !previewError.value && (recovery.value !== "STANDBY" || isRestoreFilePath(standbyFile.value.trim())) && (!backupTail.value || (tailAvailable.value && validTailPath.value))
+      !!selection.value.length &&
+      !!restoreFiles.value.length &&
+      !selectionError.value &&
+      restoreTarget.value !== undefined &&
+      !previewPending.value &&
+      !previewError.value &&
+      (recovery.value !== "STANDBY" || isRestoreFilePath(standbyFile.value.trim())) &&
+      (!backupTail.value || (tailAvailable.value && validTailPath.value))
     );
   }
   return confirmed.value && attachReady.value && !checkingAttach.value;
@@ -312,6 +362,8 @@ watch(
 
 function describeError(cause: unknown): string {
   const message = formatError(cause);
+  if (message.includes(restoreTargetChangedMarker)) return t("sqlServerMaintenance.restoreTargetChanged");
+  if (message.includes(restoreMediaChangedMarker)) return t("sqlServerMaintenance.restoreMediaChanged");
   return /\b(?:3201|5120)\b/.test(message) ? `${message}\n${t("sqlServerMaintenance.pathHint")}` : message;
 }
 
@@ -485,7 +537,7 @@ function returnBackupPopupFocus(event: Event) {
   backupPopupTrigger?.focus();
 }
 
-function sameBackupChoice(a: BackupFileChoice, b: BackupFileChoice) {
+function sameBackupChoice(a: BackupComponent, b: BackupComponent) {
   return a.kind === b.kind && a.name === b.name;
 }
 
@@ -547,6 +599,59 @@ function buildBackupSql(target: string, options: BackupOptions, verify: boolean,
   return preflight + (verify ? backupWithVerificationSql(target, options) : backupDatabaseSql(target, options));
 }
 
+const backupSchedule = computed(() => {
+  const settings = backupOptions.value;
+  const kind = backupDeviceType.value;
+  const disks = diskTargets.value;
+  if (settings.tail) return { reason: t("sqlServerMaintenance.backupScheduleTail") };
+  if (kind === "url") return { reason: t("sqlServerMaintenance.backupScheduleUrl") };
+  if (settings.media === "format") return { reason: t("sqlServerMaintenance.backupScheduleFormat") };
+  if (settings.media === "overwrite") {
+    if (kind === "disk" && disks?.some(({ state }) => state === "missing")) return { reason: t("sqlServerMaintenance.backupScheduleNewDisk") };
+    if (kind === "tape" && !(settings.checkMedia && settings.mediaName?.trim())) return { reason: t("sqlServerMaintenance.backupScheduleTapeMedia") };
+  }
+  if (!canStart.value) return { reason: t("sqlServerMaintenance.backupScheduleReview") };
+  const target = database.value;
+  const selected = backupDatabase.value;
+  let command: string;
+  try {
+    command = buildBackupSql(target, settings, backupVerify.value, disks);
+  } catch (cause) {
+    return { reason: describeError(cause) };
+  }
+  return {
+    draft: { name: settings.name?.trim() || suggestedSetName.value, stepName: t("sqlServerMaintenance.backup"), command },
+    hint: settings.media === "overwrite" ? t("sqlServerMaintenance.backupScheduleOverwrite") : "",
+    async verify() {
+      if (selected) {
+        const current = readBackupDatabases(await queryMetadata(backupDatabasesSql)).find(({ name }) => name === target);
+        if (current?.id !== selected.id || current.model !== selected.model) throw new Error(t("sqlServerMaintenance.backupSourceChanged"));
+      }
+      if (settings.components?.length) {
+        const choices = readBackupFileChoices(await queryMetadata(backupFileChoicesSql(target)));
+        if (settings.components.some((file) => !choices.some((choice) => sameBackupChoice(choice, file) && (choice.readOnly || selected?.model !== "SIMPLE")))) throw new Error(t("sqlServerMaintenance.backupSourceChanged"));
+      }
+      const registered = settings.devices.filter((device) => device.name);
+      if (registered.length) {
+        const devices = readBackupDevices(await queryMetadata(backupRegisteredDevicesSql));
+        if (registered.some((item) => !devices.some((device) => device.kind === item.kind && device.name === item.name && device.path === item.path))) throw new Error(t("sqlServerMaintenance.backupPathChanged"));
+      }
+      const tapes = settings.devices.filter((device) => device.kind === "tape" && !device.name);
+      if (tapes.length) {
+        const devices = readBackupTapes(await queryMetadata(backupTapeDevicesSql));
+        if (tapes.some((item) => !devices.some((device) => backupDeviceKey(device) === backupDeviceKey(item)))) throw new Error(t("sqlServerMaintenance.backupPathChanged"));
+      }
+      await verifyBackupDisks(settings, disks);
+    },
+  };
+});
+
+function onBackupJobSaved(name: string) {
+  savedBackupJob.value = name;
+  error.value = "";
+  status.value = "backupJobSaved";
+}
+
 async function openPicker(field: PickerField, event: MouseEvent) {
   if (!writable.value || busy.value || picker.value) return;
   const trigger = event.currentTarget as HTMLElement;
@@ -576,11 +681,11 @@ async function openPicker(field: PickerField, event: MouseEvent) {
   }
   const attached = typeof field === "number" ? attachFiles.value.find(({ id }) => id === field) : undefined;
   if (typeof field === "number" && !attached) return;
-  const chosen = attached?.path || (field === "main" ? file.value : "");
+  const chosen = attached?.path || (field === "main" || field === "addRestore" ? file.value : "");
   const location = splitServerPath(chosen);
   const mode = attached ? attached.kind : source.mode === "attach" ? "primary" : source.mode;
   const start = source.mode === "attach" ? (attached ? splitServerPath(file.value).directory : defaults.value.data) : defaults.value.backup;
-  picker.value = { field, mode, initialDirectory: location.directory || start, initialName: location.name || undefined };
+  picker.value = { field, mode, initialDirectory: location.directory || start, initialName: field === "addRestore" ? undefined : location.name || undefined };
 }
 
 function restorePickerFocus() {
@@ -604,12 +709,13 @@ function choosePath(path: string) {
   } else if (field === "backupDisk") {
     if (isDiskBackupPath(path)) addBackupDevice({ kind: "disk", path });
     else error.value = t("sqlServerMaintenance.invalidDiskBackupPath");
+  } else if (source.mode === "restore" && (field === "main" || field === "addRestore")) {
+    void inspectBackup(path, field === "addRestore");
   } else if (field !== "main") {
     restoreOverrides.value = { ...restoreOverrides.value, [field === "dataDirectory" ? "data" : "log"]: path };
   } else {
     selectedFile.value = path;
-    if (source.mode === "restore") void inspectBackup(path);
-    else void inspectAttach(path);
+    void inspectAttach(path);
   }
 }
 
@@ -709,6 +815,17 @@ async function inspectBackupDisks(devices: readonly BackupDevice[], destructive:
   );
 }
 
+async function verifyBackupDisks(settings: BackupOptions, approved: typeof diskTargets.value) {
+  if (settings.devices[0]?.kind !== "disk") return;
+  const current = await inspectBackupDisks(settings.devices, settings.media !== "append");
+  if (JSON.stringify(current) === JSON.stringify(approved)) return;
+  if (backupOptions.value === settings) {
+    diskTargets.value = current;
+    confirmed.value = false;
+  }
+  throw new Error(t("sqlServerMaintenance.backupPathChanged"));
+}
+
 watch(
   [backupDevices, backupDestructive],
   async ([devices, destructive], _previous, onCleanup) => {
@@ -724,36 +841,81 @@ watch(
   { flush: "sync" },
 );
 
-async function inspectBackup(path: string) {
-  const revision = ++headerRevision;
-  backupSets.value = [];
-  checkedPositions.value = [];
-  database.value = "";
+const inspectingPath = ref("");
+
+function cancelInspection() {
+  ++headerRevision;
+  inspecting.value = false;
+  inspectingPath.value = "";
+}
+
+async function lookupRestoreMedia(path: string) {
+  const result = await queryMetadata(backupContentsSql([{ kind: "disk", path }], true));
+  const label = readRestoreMediaLabel(result);
+  if (!label) throw new Error(t("sqlServerMaintenance.restoreLabelUnavailable", { path }));
+  if ((label.familyCount ?? 1) > 1 || (label.sequence ?? 1) > 1) throw new Error(t("sqlServerMaintenance.restoreStripedSource", { path }));
+  return { label, columns: result.columns };
+}
+
+function restoreHeaderRows(result: Awaited<ReturnType<typeof queryMetadata>>) {
+  const position = result.columns.findIndex((name) => name.toLowerCase() === "position");
+  return new Map(result.rows.map((row) => [Number(row[position]), row]));
+}
+
+function removeRestoreSource(path: string) {
   replace.value = false;
-  restoreOverrides.value = {};
+  restoreMedia.delete(path);
+  const removed = new Set(backupSets.value.filter((set) => set.sourcePath === path).map(restoreSetKey));
+  checkedSetKeys.value = checkedSetKeys.value.filter((key) => !removed.has(key));
+  backupSets.value = backupSets.value.filter((set) => set.sourcePath !== path);
+  restoreSourcePaths.value = restoreSourcePaths.value.filter((sourcePath) => sourcePath !== path);
+  file.value = restoreSourcePaths.value[0] ?? "";
+  headerError.value = "";
+}
+
+async function inspectBackup(path: string, append: boolean) {
+  if (!writable.value || busy.value || restoreReview.value) return;
+  const existing = restoreSourcePaths.value.find((sourcePath) => comparableRestorePath(sourcePath) === comparableRestorePath(path));
+  if (existing && (append || existing !== file.value)) {
+    headerError.value = t("sqlServerMaintenance.restoreDuplicateSource", { path: existing });
+    return;
+  }
+  const revision = ++headerRevision;
+  if (!append && file.value) {
+    removeRestoreSource(file.value);
+    restoreOverrides.value = {};
+  }
   headerError.value = "";
   error.value = "";
   inspecting.value = true;
+  inspectingPath.value = path;
   try {
     const result = await queryMetadata(restoreHeaderSql(path));
-    if (disposed || revision !== headerRevision) return;
-    const sets = readRestoreHeader(result);
-    if (!sets) {
-      headerError.value = t("sqlServerMaintenance.headerUnavailable");
-      return;
-    }
-    backupSets.value = sets;
-    const latest = sets.filter(({ type }) => type === 1).pop();
-    if (latest) {
-      checkedPositions.value = [latest.position];
-      database.value = latest.database;
+    if (disposed || revision !== headerRevision || !writable.value) return;
+    const sets = await readRestoreDeviceHeader(result, path, queryMetadata);
+    if (disposed || revision !== headerRevision || !writable.value) return;
+    if (!sets?.length) throw new Error(t("sqlServerMaintenance.headerUnavailable"));
+    const media = await lookupRestoreMedia(path);
+    if (disposed || revision !== headerRevision || !writable.value) return;
+    restoreMedia.set(path, { ...media, header: result.columns, rows: restoreHeaderRows(result) });
+    const needsBase = !backupSets.value.some(({ type }) => type === 1);
+    restoreSourcePaths.value = append ? [...restoreSourcePaths.value, path] : [path, ...restoreSourcePaths.value];
+    backupSets.value = append ? [...backupSets.value, ...sets] : [...sets, ...backupSets.value];
+    file.value = restoreSourcePaths.value[0]!;
+    if (needsBase) {
+      const full = sets.filter(({ type }) => type === 1).pop();
+      if (full) checkedSetKeys.value = [...checkedSetKeys.value, restoreSetKey(full)];
     }
   } catch (cause) {
-    if (!disposed && revision === headerRevision) headerError.value = `${t("sqlServerMaintenance.headerUnavailable")}\n${describeError(cause)}`;
+    if (!disposed && revision === headerRevision) headerError.value = `${path}\n${describeError(cause)}`;
   } finally {
     if (revision === headerRevision) inspecting.value = false;
   }
 }
+
+watch(restoreBase, (base) => {
+  if (!manualRestoreTarget.value) database.value = base?.database ?? "";
+});
 
 async function lookupRestoreTarget(target: string) {
   const result = readRestoreTarget(await queryMetadata(restoreTargetSql(target)));
@@ -768,7 +930,7 @@ function canBackUpTail(target: RestoreTarget | undefined) {
   return !!(target && target.id > 4 && target.logBackupSupported && (target.online || target.offline) && !target.inStandby);
 }
 
-watch([database, inspecting], async (_value, _previous, onCleanup) => {
+watch(database, async (_value, _previous, onCleanup) => {
   if (source.mode !== "restore") return;
   replace.value = false;
   restoreTarget.value = undefined;
@@ -776,7 +938,7 @@ watch([database, inspecting], async (_value, _previous, onCleanup) => {
   backupTail.value = false;
   tailLogPath.value = "";
   tailNoRecovery.value = true;
-  if (!validTarget.value || inspecting.value || !writable.value) return;
+  if (!validTarget.value || !writable.value) return;
   let stale = false;
   onCleanup(() => (stale = true));
   try {
@@ -811,7 +973,7 @@ async function lookupRestoreFiles(path: string, position: number) {
   return files;
 }
 
-watch([file, restoreBasePosition], async ([path, position], _previous, onCleanup) => {
+watch([restoreBasePath, restoreBasePosition], async ([path, position], _previous, onCleanup) => {
   if (source.mode !== "restore") return;
   restoreFiles.value = [];
   restoreFilesError.value = "";
@@ -847,12 +1009,12 @@ function restoreFilePath(file: RestoreFile) {
   return folder ? joinServerPath(folder, splitServerPath(file.physicalName).name) : "";
 }
 
-async function planRestoreLocations(path: string, target: string, files: RestoreFile[], database: RestoreTarget, { folders, overrides }: typeof restorePaths.value) {
+async function planRestoreLocations(sources: readonly string[], target: string, files: RestoreFile[], database: RestoreTarget, { folders, overrides }: typeof restorePaths.value) {
   const catalog = readRestoreFileOwners(await queryMetadata(restoreFileOwnersSql));
   if (!catalog || (database && !catalog.databases.has(database.id))) throw new Error(t("sqlServerMaintenance.replaceVerification"));
   const { owners, canViewAll } = catalog;
   const unsafePath = (path: string) => new Error(t("sqlServerMaintenance.replaceUnsafePath", { path }));
-  const used = new Set([comparableRestorePath(path)]);
+  const used = new Set(sources.map(comparableRestorePath));
   async function available(path: string) {
     if (!isRestoreFilePath(path)) throw unsafePath(path);
     const registered = owners.get(comparableRestorePath(path));
@@ -886,21 +1048,31 @@ async function verifyNewRestoreFile(path: string) {
   if (!isRestoreFilePath(path) || (await probeFile(path)) !== "missing") throw new Error(t("sqlServerMaintenance.newRestoreFileRequired", { path }));
 }
 
-async function prepareRestore(path: string, inputName: string, sets: RestoreBackupSet[], paths: typeof restorePaths.value, options: typeof restoreOptions.value) {
-  if (!isRestoreChainCompatible(sets)) throw new Error(t("sqlServerMaintenance.incompatibleRestoreChain"));
+async function prepareRestore(input: typeof restoreInput.value) {
+  const { name: inputName, knownTarget, sourcePaths, checked, plan, paths, options } = input;
+  const { sets, stopAt } = plan;
+  if (plan.error || !sets.length) throw new Error(t(`sqlServerMaintenance.${plan.error || "incompatibleRestoreChain"}`));
   const database = await lookupRestoreTarget(inputName);
   if (database && !options.replace) throw new Error(t("sqlServerMaintenance.targetExists", { database: database.name }));
   if (!database && options.replace) throw new Error(t("sqlServerMaintenance.replaceMissing"));
+  if (database && options.replace && (database.id !== knownTarget?.id || database.name !== knownTarget.name)) {
+    if (input === restoreInput.value) {
+      replace.value = false;
+      restoreTarget.value = database;
+    }
+    throw new Error(t("sqlServerMaintenance.restorePreviewAgain"));
+  }
   if (database?.id === 1) throw new Error(t("sqlServerMaintenance.replaceMaster"));
   if (options.tailLog && !canBackUpTail(database)) throw new Error(t("sqlServerMaintenance.tailLogUnavailable"));
   const target = database?.name ?? inputName;
-  const files = await lookupRestoreFiles(path, sets[0]!.position);
-  // No later restore may introduce a file which would bypass the approved MOVE destinations.
-  for (const { position } of sets.slice(1)) {
-    const next = await lookupRestoreFiles(path, position);
+  const full = sets[0]!;
+  const files = await lookupRestoreFiles(full.sourcePath!, full.position);
+  // A later set must not introduce a file outside the reviewed MOVE destinations.
+  for (const set of sets.slice(1)) {
+    const next = await lookupRestoreFiles(set.sourcePath!, set.position);
     if (next.length !== files.length || next.some(({ logicalName, type, id }) => !files.some((file) => file.logicalName === logicalName && file.type === type && file.id === id))) throw new Error(t("sqlServerMaintenance.changedRestoreFiles"));
   }
-  const { destinations, used, owners } = await planRestoreLocations(path, target, files, database, paths);
+  const { destinations, used, owners } = await planRestoreLocations(sourcePaths, target, files, database, paths);
   const moves = files.map(({ logicalName }) => ({ logicalName, physicalName: destinations.get(logicalName)! }));
   const standby = options.recovery.recovery === "STANDBY" ? options.recovery.standbyFile : undefined;
   for (const extra of [options.tailLog?.path, standby]) {
@@ -915,39 +1087,103 @@ async function prepareRestore(path: string, inputName: string, sets: RestoreBack
   const before = restrictConnections ? [alterRestoreAccessSql(target, "SINGLE_USER")] : [];
   const tailIndex = before.length;
   if (options.tailLog) before.push(backupTailLogSql(target, options.tailLog.path, options.tailLog.leaveRestoring, !!database?.offline));
-  const restore = restoreSequenceSql(target, path, sets, moves, options.replace, options.recovery);
+  const restore = restoreSequenceSql(target, full.sourcePath!, checked, moves, options.replace, options.recovery, stopAt);
   const lastRestoreIndex = before.length + restore.length - 1;
   const priorAccess = restrictConnections && database?.access !== "SINGLE_USER" ? database?.access : undefined;
   const after = priorAccess && options.recovery.recovery !== "NORECOVERY" && !options.recovery.restrictedUser ? [alterRestoreAccessSql(target, priorAccess)] : [];
   const newFiles = new Map<number, string>();
   if (options.tailLog) newFiles.set(tailIndex, options.tailLog.path);
   if (standby) newFiles.set(lastRestoreIndex, standby);
+  const verifyEachSet = sourcePaths.length > 1 || !!stopAt;
+  const firstRecoveryCandidate = options.recovery.recovery === "RECOVERY" && plan.firstPossibleStopIndex !== undefined ? before.length + plan.firstPossibleStopIndex : undefined;
+  const statements = [...before, ...restore, ...after].map((sql, index) => {
+    if (!verifyEachSet) return sql;
+    const set = sets[index - before.length];
+    const first = index === before.length;
+    const targetId = database?.id ?? (first ? null : "createdInSession");
+    const command = guardRestoreTargetSql(target, targetId, !database && first && restore.length > 1 ? rememberRestoreTargetSql(target, sql) : sql);
+    if (!set) return command;
+    const media = restoreMedia.get(set.sourcePath!);
+    const row = media?.rows.get(set.position);
+    if (!media || !row) throw new Error(t("sqlServerMaintenance.replaceBackupChanged"));
+    const batch = guardRestoreMediaSql(command, set, media.label, { label: media.columns, header: media.header, row });
+    return firstRecoveryCandidate !== undefined && index > firstRecoveryCandidate ? skipRecoveredLogSql(target, database?.id ?? null, batch) : batch;
+  });
+  const finalize = !stopAt && sourcePaths.length === 1 && !options.prompt && restore.length > 1 && options.recovery.recovery === "RECOVERY" ? finalizeRestoreSql(target, { ...options.recovery, restrictedUser: options.recovery.restrictedUser || priorAccess === "RESTRICTED_USER" }) : undefined;
+  const cleanup = database && priorAccess ? recoverRestoreAccessSql(target, database.id, priorAccess) : undefined;
+  const conditional = [finalize, cleanup].filter((sql): sql is string => !!sql).join("\n");
+  const batches = statements.join("\nGO\n");
+  const script = firstRecoveryCandidate !== undefined && firstRecoveryCandidate < lastRestoreIndex ? `-- ${t("sqlServerMaintenance.restoreCandidateLogs")}\n${batches}` : batches;
+  const reviewText = conditional ? `${script}\n\n-- ${t("sqlServerMaintenance.restoreFailureActions")}\n-- ${conditional.replace(/\r\n?|\n/g, "\n-- ")}` : script;
   return {
     database,
     target,
+    stopAt,
     destinations,
-    statements: [...before, ...restore, ...after],
+    files,
+    checked,
+    sets,
+    statements,
+    reviewText,
+    estimated: plan.estimated,
+    verifyEachSet,
+    recovery: options.recovery.recovery,
     firstRestoreIndex: before.length,
+    firstRecoveryCandidate,
     lastRestoreIndex,
     tailRestoringIndex: options.tailLog?.leaveRestoring ? tailIndex : undefined,
     newFiles,
-    backupPath: path,
     prompts: options.prompt ? sets : undefined,
-    finalize: !options.prompt && restore.length > 1 && options.recovery.recovery === "RECOVERY" ? finalizeRestoreSql(target, { ...options.recovery, restrictedUser: options.recovery.restrictedUser || priorAccess === "RESTRICTED_USER" }) : undefined,
-    cleanup: database && priorAccess ? recoverRestoreAccessSql(target, database.id, priorAccess) : undefined,
+    finalize,
+    cleanup,
   };
 }
 
-async function verifyRestoreHeader(path: string, initial: RestoreBackupSet[]) {
-  let current: ReturnType<typeof readRestoreHeader>;
-  try {
-    current = readRestoreHeader(await queryMetadata(restoreHeaderSql(path)));
-  } catch (cause) {
-    throw new Error(`${t("sqlServerMaintenance.replaceBackupChanged")}\n${describeError(cause)}`);
+async function verifyRestoreHeader(checked: readonly RestoreBackupSet[], stopAt: string | undefined) {
+  const sources = new Set(checked.map((set) => set.sourcePath!));
+  for (const path of sources) {
+    const { label, columns } = await lookupRestoreMedia(path);
+    if (sources.size > 1 && (label.familyCount !== 1 || label.sequence !== 1)) throw new Error(t("sqlServerMaintenance.restoreLabelUnavailable", { path }));
+    const original = restoreMedia.get(path);
+    if (!original || JSON.stringify(label) !== JSON.stringify(original.label) || JSON.stringify(columns) !== JSON.stringify(original.columns)) throw new Error(`${t("sqlServerMaintenance.restoreMediaChanged")}\n${path}`);
+    const result = await queryMetadata(restoreHeaderSql(path));
+    if (JSON.stringify(result.columns) !== JSON.stringify(original.header)) throw new Error(`${t("sqlServerMaintenance.replaceBackupChanged")}\n${path}`);
+    const current = stopAt ? await readRestoreDeviceHeader(result, path, queryMetadata) : readRestoreHeader(result, path);
+    const positions = new Map(current?.map((set) => [set.position, set]));
+    const rows = restoreHeaderRows(result);
+    for (const set of checked) {
+      if (set.sourcePath !== path) continue;
+      const fresh = positions.get(set.position);
+      if (!set.identity || !fresh || JSON.stringify(rows.get(set.position)) !== JSON.stringify(original.rows.get(set.position))) throw new Error(`${t("sqlServerMaintenance.replaceBackupChanged")}\n${path}`);
+      if (stopAt && fresh.timeZone !== set.timeZone) throw new Error(`${t("sqlServerMaintenance.restoreTimeZoneChanged")}\n${path}`);
+    }
   }
-  const selected = current?.filter(({ position }) => initial.some((set) => set.position === position));
-  if (!selected || selected.length !== initial.length || selected.some(({ type, database, identity }, index) => !identity || type !== initial[index]!.type || database !== initial[index]!.database || identity !== initial[index]!.identity) || !isRestoreChainCompatible(selected)) {
-    throw new Error(t("sqlServerMaintenance.replaceBackupChanged"));
+}
+
+function checkDisplayedDestinations(plan: Awaited<ReturnType<typeof prepareRestore>>) {
+  if (viewedRestoreFiles.value && [...plan.destinations].some(([file, destination]) => restoreDestinations.value.get(file) !== destination)) {
+    restoreDestinations.value = plan.destinations;
+    restorePage.value = "files";
+    throw new Error(t("sqlServerMaintenance.restoreDestinationsChanged"));
+  }
+}
+
+async function previewRestore() {
+  if (!canStart.value || source.mode !== "restore") return;
+  const input = restoreInput.value;
+  preparing.value = true;
+  error.value = "";
+  try {
+    await store.ensureConnected(input.connectionId);
+    const plan = await prepareRestore(input);
+    await verifyRestoreHeader(input.checked, plan.stopAt);
+    if (disposed || !writable.value || input !== restoreInput.value) return;
+    checkDisplayedDestinations(plan);
+    restoreReview.value = plan;
+  } catch (cause) {
+    if (!disposed) error.value = describeError(cause);
+  } finally {
+    preparing.value = false;
   }
 }
 
@@ -955,7 +1191,7 @@ watch(restorePage, (page) => {
   if (page === "files") viewedRestoreFiles.value = true;
 });
 
-watch([viewedRestoreFiles, file, database, restoreFiles, restoreTarget, restorePaths], async (_values, _previous, onCleanup) => {
+watch([viewedRestoreFiles, restoreSourcePaths, database, restoreFiles, restoreTarget, restorePaths], async (_values, _previous, onCleanup) => {
   restoreDestinations.value = new Map();
   previewError.value = "";
   previewPending.value = false;
@@ -964,7 +1200,7 @@ watch([viewedRestoreFiles, file, database, restoreFiles, restoreTarget, restoreP
   onCleanup(() => (stale = true));
   previewPending.value = true;
   try {
-    const plan = await planRestoreLocations(file.value, restoreTarget.value?.name ?? database.value.trim(), restoreFiles.value, restoreTarget.value, restorePaths.value);
+    const plan = await planRestoreLocations(restoreSourcePaths.value, restoreTarget.value?.name ?? database.value.trim(), restoreFiles.value, restoreTarget.value, restorePaths.value);
     if (!stale) restoreDestinations.value = plan.destinations;
   } catch (cause) {
     if (!stale) previewError.value = describeError(cause);
@@ -992,9 +1228,9 @@ async function start() {
   const config = connection.value;
   const target = source.mode === "backup" ? database.value : database.value.trim();
   const path = file.value;
-  const sets = selection.value;
-  const paths = restorePaths.value;
-  const options = restoreOptions.value;
+  const input = restoreInput.value;
+  const reviewed = restoreReview.value;
+  if (source.mode === "restore" && requiresRestoreReview.value && !reviewed) return;
   const attached = attachFiles.value;
   const rebuilding = rebuildLog.value;
   const approvedDisks = diskTargets.value;
@@ -1006,13 +1242,13 @@ async function start() {
   try {
     await store.ensureConnected(source.connectionId);
     if (disposed || !writable.value) return;
-    const plan = source.mode === "restore" ? await prepareRestore(path, target, sets, paths, options) : undefined;
-    if (disposed || !writable.value) return;
-    if (plan && viewedRestoreFiles.value && [...plan.destinations].some(([file, destination]) => restoreDestinations.value.get(file) !== destination)) {
-      restoreDestinations.value = plan.destinations;
-      restorePage.value = "files";
-      throw new Error(t("sqlServerMaintenance.restoreDestinationsChanged"));
+    const plan = source.mode === "restore" ? (reviewed ?? (await prepareRestore(input))) : undefined;
+    if (plan) {
+      if (reviewed) await verifyRestoreHeader(input.checked, plan.stopAt);
+      checkDisplayedDestinations(plan);
+      if (input !== restoreInput.value) throw new Error(t("sqlServerMaintenance.restorePreviewAgain"));
     }
+    if (disposed || !writable.value) return;
     const statements = plan?.statements ?? [
       source.mode === "backup"
         ? buildBackupSql(target, settings, verify, approvedDisks)
@@ -1026,20 +1262,25 @@ async function start() {
       connection: config,
       scope: "connection",
       source: title.value,
-      reviewText: [...statements, plan?.finalize, plan?.cleanup].filter(Boolean).join("\n"),
+      reviewText: plan?.reviewText ?? statements.join("\n"),
       execute: async () => {
         if (disposed || !writable.value) return;
         if (plan) {
-          const current = await prepareRestore(path, target, sets, paths, options);
-          if (current.database?.id !== plan.database?.id || current.statements.join("\n") !== statements.join("\n") || current.cleanup !== plan.cleanup) throw new Error(t("sqlServerMaintenance.replaceVerification"));
-          if (disposed || !writable.value) return;
-          await verifyRestoreHeader(path, sets);
-          if (disposed || !writable.value) return;
-          if (current.database && options.closeConnections) {
-            await api.closeDatabaseConnection(source.connectionId, current.database.name);
-            if (disposed || !writable.value) return;
-            await verifyRestoreHeader(path, sets);
+          if (input !== restoreInput.value) throw new Error(t("sqlServerMaintenance.restorePreviewAgain"));
+          const recheck = async () => {
+            const current = await prepareRestore(input);
+            if (JSON.stringify(current.database) !== JSON.stringify(plan.database) || JSON.stringify(current.files) !== JSON.stringify(plan.files) || current.reviewText !== plan.reviewText) throw new Error(t("sqlServerMaintenance.restorePreviewAgain"));
+            await verifyRestoreHeader(input.checked, plan.stopAt);
+          };
+          await recheck();
+          if (disposed || !writable.value || input !== restoreInput.value) return;
+          if (plan.database && input.options.closeConnections) {
+            await api.closeDatabaseConnection(input.connectionId, plan.database.name);
+            if (disposed || !writable.value || input !== restoreInput.value) return;
+            if (plan.verifyEachSet) await recheck();
+            else await verifyRestoreHeader(input.checked, plan.stopAt);
           }
+          if (input !== restoreInput.value) throw new Error(t("sqlServerMaintenance.restorePreviewAgain"));
         } else if (source.mode === "backup") {
           if (connection.value !== config || buildBackupSql(database.value, backupOptions.value, backupVerify.value, diskTargets.value) !== statements[0]) throw new Error(t("sqlServerMaintenance.backupSourceChanged"));
           if (settings.tail) {
@@ -1049,35 +1290,26 @@ async function start() {
               throw new Error(t("sqlServerMaintenance.backupSourceChanged"));
             }
           }
-          if (settings.devices[0]?.kind === "disk") {
-            const current = await inspectBackupDisks(settings.devices, settings.media !== "append");
-            if (
-              current.some(({ state, mediaId }, index) => {
-                const approved = approvedDisks?.[index];
-                return state !== approved?.state || mediaId?.setId !== approved?.mediaId?.setId || mediaId?.familyId !== approved?.mediaId?.familyId;
-              })
-            ) {
-              diskTargets.value = current;
-              confirmed.value = false;
-              throw new Error(t("sqlServerMaintenance.backupPathChanged"));
-            }
-          }
+          await verifyBackupDisks(settings, approvedDisks);
         } else if (source.mode === "attach") {
           await verifyAttachPaths(path, attached, rebuilding);
         }
-        if (!disposed && writable.value && (source.mode !== "backup" || connection.value === config)) await run(statements, plan, source.mode === "backup" && (verify || (settings.devices[0]?.kind === "disk" && settings.media !== "append")));
+        if (!disposed && writable.value && (source.mode !== "backup" || connection.value === config)) await run(statements, plan, plan?.verifyEachSet || (source.mode === "backup" && (verify || (settings.devices[0]?.kind === "disk" && settings.media !== "append"))));
       },
     });
   } catch (cause) {
-    if (!disposed) error.value = describeError(cause);
+    if (!disposed) {
+      restoreReview.value = undefined;
+      error.value = describeError(cause);
+    }
   } finally {
     preparing.value = false;
   }
 }
 
-async function closeRunSession(clientSessionId: string): Promise<boolean> {
+async function closeRunSession({ connectionId, clientSessionId }: NonNullable<typeof activeRun>): Promise<boolean> {
   try {
-    return await api.closeClientConnectionSession(source.connectionId, "master", clientSessionId);
+    return await api.closeClientConnectionSession(connectionId, "master", clientSessionId);
   } catch (cause) {
     if (!disposed) error.value = [error.value, describeError(cause)].filter(Boolean).join("\n");
     return false;
@@ -1088,7 +1320,7 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
   status.value = "running";
   stoppedRestoreMessage.value = "";
   const clientSessionId = `sqlserver-maintenance:${uuid()}`;
-  const job: NonNullable<typeof activeRun> = { clientSessionId };
+  const job: NonNullable<typeof activeRun> = { connectionId: source.connectionId, clientSessionId };
   const runConnection = connection.value;
   let pausedTargetId: number | undefined;
   activeRun = job;
@@ -1102,7 +1334,7 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
       });
   async function execute(sql: string) {
     const executionId = uuid();
-    const transport = api.executeQuery(source.connectionId, "master", sql, undefined, executionId, { timeoutSecs: 0, clientSessionId, ...(simple ? { executionMode: "simple" as const } : {}) });
+    const transport = api.executeQuery(job.connectionId, "master", sql, undefined, executionId, { timeoutSecs: 0, clientSessionId, ...(simple ? { executionMode: "simple" as const } : {}) });
     job.current = { executionId, transport };
     const finished = transport.then((result) => {
       if (result.execution_error || result.error) throw new Error(result.error ? formatError(result.error) : t("sqlServerMaintenance.executionFailed"));
@@ -1111,12 +1343,14 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
     return stopped ? Promise.race([finished, stopped]) : finished;
   }
   let lastCompleted = -1;
+  let recoveredDuringSequence = false;
   let accessChangeStarted = false;
   let failure: { cause: unknown } | undefined;
   try {
     try {
       for (const [index, sql] of statements.entries()) {
         if (disposed || job.stop) break;
+        if (restore && recoveredDuringSequence && index <= restore.lastRestoreIndex) continue;
         const upcoming = restore && index > restore.firstRestoreIndex ? restore.prompts?.[index - restore.firstRestoreIndex] : undefined;
         if (upcoming && restore?.prompts) {
           if (pausedTargetId === undefined) {
@@ -1134,7 +1368,6 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
           nextRestoreSet.value = undefined;
           if (disposed || job.stop) break;
           if (!writable.value || connection.value !== runConnection) throw new Error(t("sqlServerMaintenance.restoreTargetChanged"));
-          await verifyRestoreHeader(restore.backupPath, restore.prompts);
           const current = await lookupRestoreTarget(restore.target);
           const catalog = readRestoreFileOwners(await queryMetadata(restoreFileOwnersSql));
           if (
@@ -1147,12 +1380,33 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
           )
             throw new Error(t("sqlServerMaintenance.restoreTargetChanged"));
         }
+        const nextSet = restore?.sets[index - restore.firstRestoreIndex];
+        if (restore?.verifyEachSet && nextSet && !upcoming && index > restore.firstRestoreIndex) {
+          const current = await lookupRestoreTarget(restore.target);
+          if (!current?.restoring || current.name !== restore.target || current.id !== (restore.database?.id ?? pausedTargetId)) throw new Error(t("sqlServerMaintenance.restoreTargetChanged"));
+        }
         const newFile = restore?.newFiles.get(index);
         if (newFile) await verifyNewRestoreFile(newFile);
+        if (nextSet && (restore?.verifyEachSet || upcoming)) await verifyRestoreHeader([nextSet], restore?.stopAt);
         if (disposed || job.stop) break;
+        if (restore && (!writable.value || connection.value !== runConnection)) throw new Error(t("sqlServerMaintenance.restoreTargetChanged"));
         if (restore?.cleanup && index === 0) accessChangeStarted = true;
         if (!(await execute(sql))) return;
         lastCompleted = index;
+        if (restore?.verifyEachSet && index === restore.firstRestoreIndex && index < restore.lastRestoreIndex && !restore.database) {
+          const created = await lookupRestoreTarget(restore.target);
+          if (!created?.restoring || created.name !== restore.target) throw new Error(t("sqlServerMaintenance.restoreTargetChanged"));
+          pausedTargetId = created.id;
+        }
+        const candidate = restore?.firstRecoveryCandidate !== undefined && index >= restore.firstRecoveryCandidate && index < restore.lastRestoreIndex;
+        if (restore?.stopAt && (candidate || index === restore.lastRestoreIndex)) {
+          const current = await lookupRestoreTarget(restore.target);
+          if (!current || current.name !== restore.target || current.id !== (restore.database?.id ?? pausedTargetId)) throw new Error(t("sqlServerMaintenance.restoreTimeUnconfirmed"));
+          if (candidate && current.restoring && !current.inStandby) continue;
+          const expectedState = restore.recovery === "NORECOVERY" ? current.restoring : current.online && current.inStandby === (restore.recovery === "STANDBY");
+          if (!expectedState) throw new Error(t("sqlServerMaintenance.restoreTimeUnconfirmed"));
+          recoveredDuringSequence = candidate;
+        }
       }
     } catch (cause) {
       failure = { cause };
@@ -1166,7 +1420,7 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
         recovering.value = true;
         const partial = lastCompleted >= restore.firstRestoreIndex && lastCompleted < restore.lastRestoreIndex;
         const tailOnly = restore.tailRestoringIndex !== undefined && lastCompleted === restore.tailRestoringIndex;
-        if (partial && restore.finalize && !job.stop && !disposed) {
+        if (partial && restore.finalize && !job.stop && !disposed && writable.value && connection.value === runConnection && source.connectionId === job.connectionId) {
           try {
             await execute(restore.finalize);
             restoreMessage = t("sqlServerMaintenance.restorePartiallyRecovered");
@@ -1214,10 +1468,10 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
       if (restore) throw new Error([restoreMessage, ...errors].filter(Boolean).join("\n"));
       throw failure?.cause;
     }
-    status.value = "done";
+    status.value = restore?.stopAt && (restore.estimated || restore.recovery !== "RECOVERY") ? "restoreStaged" : "done";
     if (source.mode !== "backup") {
       try {
-        await store.loadDatabases(source.connectionId, { force: true });
+        await store.loadDatabases(job.connectionId, { force: true });
       } catch (cause) {
         if (!disposed) error.value = `${t("sqlServerMaintenance.refreshFailed")}\n${describeError(cause)}`;
       }
@@ -1226,7 +1480,7 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
     clearInterval(timer);
     stopWaiting = undefined;
     activeRun = undefined;
-    if (job.stop !== "close") await closeRunSession(clientSessionId);
+    if (job.current && job.stop !== "close") await closeRunSession(job);
     if (job.stop && job.stop !== "close") {
       if (!disposed) status.value = "stopped";
       cancelling.value = false;
@@ -1239,15 +1493,17 @@ async function run(statements: string[], restore?: Awaited<ReturnType<typeof pre
 
 async function cancel() {
   const job = activeRun;
-  const current = job?.current;
-  if (!job || !current || job.stop || recovering.value) return;
-  cancelling.value = true;
+  if (!job || job.stop || recovering.value) return;
   if (source.mode === "restore") {
+    cancelling.value = true;
     // Local cancellation can resolve before SQL Server finishes the statement.
     job.stop = "afterStep";
     resumeRestore?.();
     return;
   }
+  const current = job.current;
+  if (!current) return;
+  cancelling.value = true;
   job.stop = "close";
   try {
     await api.cancelQuery(current.executionId);
@@ -1255,9 +1511,9 @@ async function cancel() {
     if (!disposed) error.value = describeError(cause);
   }
   try {
-    if (!(await closeRunSession(job.clientSessionId))) {
+    if (!(await closeRunSession(job))) {
       // The request may still be opening its dedicated session; retry cleanup after it settles.
-      const closeAfterDispatch = () => closeRunSession(job.clientSessionId);
+      const closeAfterDispatch = () => closeRunSession(job);
       void current.transport.then(closeAfterDispatch, closeAfterDispatch);
     }
   } finally {
@@ -1520,7 +1776,13 @@ onBeforeUnmount(() => {
               </fieldset>
             </TabsContent>
           </Tabs>
-          <Tabs v-if="source.mode === 'restore'" v-model="restorePage" orientation="vertical" class="flex-col gap-4 sm:flex-row">
+          <section v-if="source.mode === 'restore' && restoreReview" class="min-w-0 space-y-2" :aria-label="t('sqlServerMaintenance.previewRestore')">
+            <p class="break-all font-medium">{{ t("sqlServerMaintenance.targetDatabase") }} · {{ restoreReview.target }}</p>
+            <p v-if="restoreReview.stopAt">{{ t("sqlServerMaintenance.restoreTimeLocal") }} · {{ restoreReview.stopAt }}</p>
+            <p v-if="restoreReview.estimated" class="text-xs text-muted-foreground">{{ t("sqlServerMaintenance.restoreTimeEstimate") }}</p>
+            <pre tabindex="0" class="max-h-96 overflow-auto whitespace-pre-wrap break-all rounded-md border p-3 font-mono text-xs">{{ restoreReview.reviewText }}</pre>
+          </section>
+          <Tabs v-else-if="source.mode === 'restore'" v-model="restorePage" orientation="vertical" class="flex-col gap-4 sm:flex-row">
             <TabsList :aria-label="t('sqlServerMaintenance.restore')" class="h-fit shrink-0 justify-start sm:w-28 sm:flex-col sm:items-stretch">
               <TabsTrigger v-for="page in ['general', 'files', 'options']" :key="page" :value="page" class="sm:justify-start">{{ t(`sqlServerMaintenance.${page}`) }}</TabsTrigger>
             </TabsList>
@@ -1529,26 +1791,50 @@ onBeforeUnmount(() => {
                 <Label :for="`${id}-restore-source`">{{ t("sqlServerMaintenance.restoreSource") }}</Label>
                 <div class="flex items-center gap-2">
                   <Input :id="`${id}-restore-source`" :model-value="file" :placeholder="t('sqlServerMaintenance.notSelected')" readonly class="font-mono" />
-                  <Button variant="outline" size="sm" :disabled="busy || !writable" @click="openPicker('main', $event)">{{ t("sqlServerMaintenance.browse") }}</Button>
+                  <Button variant="outline" size="sm" :disabled="busy || inspecting || !writable" @click="openPicker('main', $event)">{{ t("sqlServerMaintenance.browse") }}</Button>
+                  <Button variant="outline" size="sm" :disabled="busy || inspecting || !writable" @click="openPicker('addRestore', $event)">{{ t("sqlServerMaintenance.addRestoreSource") }}</Button>
                 </div>
+                <ul v-if="restoreSourcePaths.length" :aria-label="t('sqlServerMaintenance.restoreSource')" class="space-y-1">
+                  <li v-for="path in restoreSourcePaths" :key="path" class="flex items-center gap-2">
+                    <span class="min-w-0 flex-1 break-all font-mono text-xs">{{ path }}</span>
+                    <Button variant="ghost" size="sm" :aria-label="t('sqlServerMaintenance.removeRestoreSource', { path })" :disabled="busy || inspecting || !writable" @click="removeRestoreSource(path)">{{ t("sqlServerMaintenance.remove") }}</Button>
+                  </li>
+                </ul>
               </div>
               <div class="space-y-1">
                 <Label :for="`${id}-database`">{{ t("sqlServerMaintenance.targetDatabase") }}</Label>
-                <Input :id="`${id}-database`" v-model="database" maxlength="128" :disabled="busy || inspecting" />
+                <Input :id="`${id}-database`" v-model="database" maxlength="128" :disabled="busy || inspecting || !writable" @update:model-value="manualRestoreTarget = true" />
               </div>
               <p class="font-medium">{{ t("sqlServerMaintenance.backupSets") }}</p>
-              <p v-if="inspecting" class="text-xs text-muted-foreground" role="status">{{ t("sqlServerMaintenance.inspecting") }}</p>
-              <p v-if="headerError || selectionError" class="whitespace-pre-wrap break-words text-xs text-destructive" role="alert">{{ headerError || t(`sqlServerMaintenance.${selectionError}`) }}</p>
+              <div v-if="inspecting" class="flex items-center gap-2">
+                <p class="break-all text-xs text-muted-foreground" role="status">{{ t("sqlServerMaintenance.inspecting") }} {{ inspectingPath }}</p>
+                <Button size="sm" variant="ghost" @click="cancelInspection">{{ t("common.cancel") }}</Button>
+              </div>
+              <p v-if="headerError" class="whitespace-pre-wrap break-words text-xs text-destructive" role="alert">{{ headerError }}</p>
+              <p v-if="selectionError" class="text-xs text-destructive" role="alert">{{ t(`sqlServerMaintenance.${selectionError}`) }}</p>
               <div class="min-h-28 max-h-48 overflow-auto rounded-md border" tabindex="0" role="region" :aria-label="t('sqlServerMaintenance.backupSets')">
                 <table class="w-full text-left text-xs">
                   <thead class="sticky top-0 bg-muted text-muted-foreground">
                     <tr>
+                      <th v-if="requiresRestoreReview" scope="col" class="px-2 py-1.5">{{ t("sqlServerMaintenance.restoreOrder") }}</th>
+                      <th v-if="restoreSourcePaths.length > 1" scope="col" class="px-2 py-1.5">{{ t("sqlServerMaintenance.restoreSource") }}</th>
                       <th v-for="column in ['selectSet', 'setPosition', 'setType', 'setDatabase', 'setFinish', 'setSize']" :key="column" scope="col" class="whitespace-nowrap px-2 py-1.5 font-medium">{{ t(`sqlServerMaintenance.${column}`) }}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="set in backupSets" :key="set.position" class="border-t">
-                      <td class="px-2 py-1.5"><input v-model="checkedPositions" :value="set.position" type="checkbox" class="h-4 w-4 accent-primary" :aria-label="t('sqlServerMaintenance.selectPosition', { position: set.position })" :disabled="busy || !!picker" /></td>
+                    <tr v-for="set in backupSets" :key="restoreSetKey(set)" class="border-t">
+                      <td v-if="requiresRestoreReview" class="px-2 py-1.5">{{ selectionError ? "—" : (appliedOrder.get(restoreSetKey(set)) ?? (checkedSetKeys.includes(restoreSetKey(set)) ? t("sqlServerMaintenance.restoreAfterTime") : "—")) }}</td>
+                      <td v-if="restoreSourcePaths.length > 1" class="break-all px-2 py-1.5 font-mono">{{ set.sourcePath }}</td>
+                      <td class="px-2 py-1.5">
+                        <input
+                          v-model="checkedSetKeys"
+                          :value="restoreSetKey(set)"
+                          type="checkbox"
+                          class="h-4 w-4 accent-primary"
+                          :aria-label="restoreSourcePaths.length > 1 ? t('sqlServerMaintenance.selectSourcePosition', { path: set.sourcePath, position: set.position }) : t('sqlServerMaintenance.selectPosition', { position: set.position })"
+                          :disabled="busy || inspecting || !!picker || !writable"
+                        />
+                      </td>
                       <td class="px-2 py-1.5 tabular-nums">{{ set.position }}</td>
                       <td class="whitespace-nowrap px-2 py-1.5">{{ t(`sqlServerMaintenance.${set.type === 1 ? "setFull" : set.type === 5 ? "setDifferential" : set.type === 2 ? "setLog" : "setOther"}`) }}</td>
                       <td class="break-all px-2 py-1.5">{{ set.database }}</td>
@@ -1560,6 +1846,12 @@ onBeforeUnmount(() => {
                     </tr>
                   </tbody>
                 </table>
+              </div>
+              <label class="flex items-center gap-2"><input v-model="timedRestore" type="checkbox" class="size-4 accent-primary" :disabled="busy || inspecting || !writable" />{{ t("sqlServerMaintenance.restoreToTime") }}</label>
+              <div v-if="timedRestore" class="space-y-1">
+                <Label :for="`${id}-stop-at`">{{ t("sqlServerMaintenance.restoreTimeLocal") }}</Label>
+                <Input :id="`${id}-stop-at`" v-model="restoreTimeInput" type="datetime-local" step="1" :disabled="busy || inspecting || !writable" />
+                <p v-if="planned.estimated && !selectionError" role="status" class="text-xs text-muted-foreground">{{ t("sqlServerMaintenance.restoreTimeEstimate") }}</p>
               </div>
               <p v-if="relocateAll && (restoreLocations.data || restoreLocations.log)" class="break-all text-xs text-muted-foreground">{{ t("sqlServerMaintenance.restoreDirectories", restoreLocations) }}</p>
             </TabsContent>
@@ -1719,6 +2011,7 @@ onBeforeUnmount(() => {
             <input :id="`${id}-confirm-tail-log`" v-model="backupTailConfirmed" type="checkbox" class="mt-0.5 size-4 shrink-0 accent-primary" :disabled="busy || !writable" />{{ t("sqlServerMaintenance.confirmBackupTail", { database }) }}
           </label>
         </template>
+        <p v-else-if="status === 'backupJobSaved'" class="break-words font-medium" role="status">{{ t("sqlServerMaintenance.backupJobSaved", { name: savedBackupJob }) }}</p>
         <div v-else class="space-y-2" role="status">
           <p class="flex items-center gap-2 font-medium">
             <Loader2 v-if="status === 'running'" class="h-4 w-4 motion-safe:animate-spin" />{{
@@ -1728,11 +2021,16 @@ onBeforeUnmount(() => {
           <ul v-if="source.mode === 'backup'" class="space-y-1 break-all text-xs text-muted-foreground">
             <li v-for="device in backupDevices" :key="backupDeviceKey(device)">{{ device.path }}</li>
           </ul>
+          <p v-else-if="source.mode === 'restore' && nextRestoreSet" class="break-all font-mono text-xs">{{ nextRestoreSet.sourcePath || file }}</p>
+          <ul v-else-if="source.mode === 'restore'" class="space-y-1 break-all text-xs text-muted-foreground">
+            <li v-for="path in restoreSourcePaths" :key="path">{{ path }}</li>
+          </ul>
           <p v-else class="break-all text-xs text-muted-foreground">{{ file }}</p>
           <p v-if="source.mode === 'backup' && status !== 'running' && usesTailLog" class="text-xs text-muted-foreground">{{ t("sqlServerMaintenance.backupTailState", { database }) }}</p>
           <p class="text-xs tabular-nums text-muted-foreground">{{ t("sqlServerMaintenance.elapsed", { seconds: elapsed }) }}</p>
           <p v-if="status !== 'done' && source.mode !== 'restore'" class="text-xs text-muted-foreground">{{ t("sqlServerMaintenance.cancelHint") }}</p>
           <p v-if="status === 'stopped' && stoppedRestoreMessage" class="text-xs text-muted-foreground">{{ stoppedRestoreMessage }}</p>
+          <p v-if="status === 'restoreStaged'" class="text-xs text-muted-foreground">{{ t(`sqlServerMaintenance.${recovery === "NORECOVERY" ? "restoreTimeStaged" : recovery === "STANDBY" ? "restoreTimeStandby" : "restoreTimeUnconfirmed"}`) }}</p>
           <p v-if="status === 'done' && source.mode === 'restore'" class="text-xs text-muted-foreground">{{ t(`sqlServerMaintenance.${recoveryHint}`) }}</p>
           <div v-if="nextRestoreSet" class="space-y-1 rounded-md border bg-muted/35 px-3 py-2 text-xs">
             <p class="font-medium">{{ t("sqlServerMaintenance.nextRestoreSet", { position: nextRestoreSet.position, type: t(`sqlServerMaintenance.${nextRestoreSet.type === 5 ? "setDifferential" : "setLog"}`) }) }}</p>
@@ -1744,8 +2042,15 @@ onBeforeUnmount(() => {
       <DialogFooter class="shrink-0">
         <Button v-if="status === 'running'" variant="outline" :disabled="cancelling || recovering" @click="cancel">{{ t(nextRestoreSet ? "sqlServerMaintenance.stopAtPrompt" : source.mode === "restore" ? "sqlServerMaintenance.stopRestore" : "sqlServerMaintenance.cancelWait") }}</Button>
         <Button v-else variant="outline" :disabled="busy" @click="close">{{ t(source.mode === "backup" && status === "configure" ? "common.cancel" : "common.close") }}</Button>
+        <SqlServerBackupSchedule v-if="source.mode === 'backup' && status === 'configure'" :connection-id="source.connectionId" :get-backup="() => backupSchedule" @saved="onBackupJobSaved" />
         <Button v-if="nextRestoreSet" ref="continueButton" :disabled="cancelling" @click="resumeRestore?.()">{{ t("sqlServerMaintenance.continueRestore") }}</Button>
-        <Button v-if="status === 'configure'" :variant="replace || (source.mode === 'backup' && (usesTailLog || backupDestructive)) ? 'destructive' : 'default'" :disabled="!canStart" @click="start"><Loader2 v-if="preparing" class="h-4 w-4 motion-safe:animate-spin" />{{ title }}</Button>
+        <Button v-if="source.mode === 'restore' && status === 'configure' && restoreReview" variant="outline" :disabled="busy" @click="restoreReview = undefined">{{ t("sqlServerMaintenance.backToConfiguration") }}</Button>
+        <Button v-if="source.mode === 'restore' && status === 'configure' && !restoreReview" :variant="requiresRestoreReview ? 'default' : 'outline'" :disabled="!canStart" @click="previewRestore()"
+          ><Loader2 v-if="preparing" class="h-4 w-4 motion-safe:animate-spin" />{{ t("sqlServerMaintenance.previewRestore") }}</Button
+        >
+        <Button v-if="status === 'configure' && (source.mode !== 'restore' || !requiresRestoreReview || restoreReview)" :variant="replace || (source.mode === 'backup' && (usesTailLog || backupDestructive)) ? 'destructive' : 'default'" :disabled="!canStart" @click="start"
+          ><Loader2 v-if="preparing" class="h-4 w-4 motion-safe:animate-spin" />{{ title }}</Button
+        >
       </DialogFooter>
       <Dialog v-if="backupPopup" :open="true" @update:open="!$event && (backupPopup = undefined)">
         <DialogScrollContent class="flex min-h-0 flex-col sm:max-w-[680px]" @close-auto-focus="returnBackupPopupFocus">

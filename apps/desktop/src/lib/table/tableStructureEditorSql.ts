@@ -104,6 +104,27 @@ export interface OracleForeignKeyChange {
   target: OracleForeignKeyDefinition | null;
 }
 
+export type SqlServerConstraintDefinition = { kind: "check"; name: string; expression: string } | { kind: "unique"; name: string; columns: string[] };
+
+export interface SqlServerConstraintChange {
+  original: { objectId: number; definition: SqlServerConstraintDefinition; rebuildable: boolean; referenced: boolean } | null;
+  target: SqlServerConstraintDefinition | null;
+}
+
+export interface SqlServerConstraintBaseline {
+  database: string;
+  schema: string;
+  tableName: string;
+  tableId: number;
+  modified: string;
+  columns: string[];
+}
+
+export interface SqlServerConstraints {
+  baseline?: SqlServerConstraintBaseline;
+  changes: SqlServerConstraintChange[];
+}
+
 export type OracleConstraintChange = {
   original: OracleConstraintDefinition | null;
   target: OracleConstraintDefinition | null;
@@ -203,6 +224,7 @@ export interface BuildTableStructureChangeSqlOptions {
   primaryKeyName?: string;
   oracleForeignKeyChanges?: OracleForeignKeyChange[];
   oracleConstraintChanges?: OracleConstraintChange[];
+  sqlServerConstraints?: SqlServerConstraints;
   /** Ordered change to an existing Oracle-family primary key; an empty target removes it. */
   primaryKeyChange?: {
     name: string;
@@ -232,6 +254,7 @@ export interface TableStructureChangeSql {
   warnings: string[];
   triggerOperations?: OracleTriggerStructureOperation[];
   oracleTriggerContract?: 1;
+  sqlServerConstraintContract?: 1;
 }
 
 export interface OracleTriggerStructureOperation {

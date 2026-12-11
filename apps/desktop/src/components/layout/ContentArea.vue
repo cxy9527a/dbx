@@ -165,6 +165,7 @@ const TableStructureEditor = defineAsyncComponent(() => import("@/components/str
 const DatabaseUserAdmin = defineAsyncComponent(() => import("@/components/admin/DatabaseUserAdmin.vue"));
 const XuguUserPermissions = defineAsyncComponent(() => import("@/components/admin/XuguUserPermissions.vue"));
 const ProcessListPanel = defineAsyncComponent(() => import("@/components/admin/ProcessListPanel.vue"));
+const SqlServerAgentPanel = defineAsyncComponent(() => import("@/components/admin/SqlServerAgentPanel.vue"));
 const SqlServerActivityTracePanel = defineAsyncComponent(() => import("@/components/admin/SqlServerActivityTracePanel.vue"));
 const MySqlDashboard = defineAsyncComponent(() => import("@/components/admin/MySqlDashboard.vue"));
 const PostgresDashboard = defineAsyncComponent(() => import("@/components/admin/PostgresDashboard.vue"));
@@ -180,6 +181,7 @@ const ExplainPlanViewer = defineAsyncComponent(() => import("@/components/explai
 const QueryChart = defineAsyncComponent(() => import("@/components/chart/QueryChart.vue"));
 const GraphResultView = defineAsyncComponent(() => import("@/components/graph/GraphResultView.vue"));
 import { useQueryStore } from "@/stores/queryStore";
+import { useSqlcmdPreview } from "@/composables/useSqlcmdPreview";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useProductionSafetyStore } from "@/stores/productionSafetyStore";
 import type { ContentAreaSurfaceEmits, ContentAreaSurfaceProps } from "@/components/layout/querySurfaces";
@@ -222,6 +224,7 @@ import type { ExportReadControl } from "@/lib/export/snapshotCompletion";
 import type { SqlInsertMode } from "@/lib/export/sqlInsertMode";
 import { promptExportSavePath } from "@/lib/export/exportPath";
 import { queryResultExportBaseName } from "@/lib/export/saveTextFile";
+import { formatTsv } from "@/lib/export/exportFormats";
 import { applyMongoGridChangesToDocument, applyMongoGridChangesToDocumentBaseline, serializeMongoDeleteId, serializeMongoDocumentId, type MongoInputValue } from "@/lib/mongo/mongoDocumentValues";
 import { buildMongoQueryResultOperations, formatMongoQueryResultOperationPreview } from "@/lib/mongo/mongoQueryResultEditing";
 import { buildInfluxDbV1DeleteStatements, canDeleteInfluxDbV1Row, resolveInfluxDbV1DeleteTarget } from "@/lib/influxdb/influxDbV1Delete";
@@ -323,6 +326,7 @@ const emit = defineEmits<ContentAreaSurfaceEmits & { toggleResultFullscreen: [bu
 const { t } = useI18n();
 const resultFullscreenLabel = computed(() => t(props.resultFullscreen ? "editor.exitFullscreenResultsPane" : "editor.fullscreenResultsPane"));
 const queryStore = useQueryStore();
+const previewSqlcmd = useSqlcmdPreview();
 const connectionStore = useConnectionStore();
 const productionSafetyStore = useProductionSafetyStore();
 function updateStructureDraft(draft: TableStructureEditorDraft | undefined, originTabId?: string) {
@@ -1051,6 +1055,21 @@ const hasTabularResult = computed(() => {
   if (props.activeTab.result?.columns.length && props.activeTab.result.server_message !== true) return true;
   return visibleResultItems.value.length > 0;
 });
+const textResult = computed(() => {
+  const result = props.activeTab.result;
+  return activeEffectiveDatabaseType.value === "sqlserver" && result?.columns.length && !result.server_message && !isQueryExecutionErrorResult(result) ? result : undefined;
+});
+const resultText = computed(() => {
+  const result = textResult.value;
+  if (!result) return "";
+  if (!result.hidden_column_indexes?.length) return formatTsv(result.columns, result.rows);
+  const hidden = new Set(result.hidden_column_indexes);
+  const visible = result.columns.map((_, index) => index).filter((index) => !hidden.has(index));
+  return formatTsv(
+    visible.map((index) => result.columns[index]!),
+    result.rows.map((row) => visible.map((index) => row[index] ?? null)),
+  );
+});
 const redisConsoleResults = computed(() => (props.activeTab.results?.length ? props.activeTab.results : props.activeTab.result ? [props.activeTab.result] : []));
 const canShowRedisConsoleOutput = computed(() => activeEffectiveDatabaseType.value === "redis" && (props.activeTab.isExecuting || redisConsoleResults.value.some((result) => result.execution_error === true || typeof result.redis_console_output === "string")));
 const redisResultViewMode = computed<RedisResultViewMode>(() => (activeEffectiveDatabaseType.value === "redis" ? (props.activeTab.uiState?.redisResultViewMode ?? "grid") : "grid"));
@@ -1141,6 +1160,7 @@ function setRedisResultViewMode(mode: RedisResultViewMode) {
 }
 
 function selectOutputView(tabId: string, view: TabOutputView) {
+  if (view === "result" && textResult.value) queryStore.loadDeferredGridMetadata(tabId);
   queryStore.updateTabUiState(tabId, {
     activeOutputView: view,
     autoSwitchedToMessagesDuringExecution: false,
@@ -1534,6 +1554,12 @@ watch(
       return;
     }
     if (props.activeTab.isExecuting) return;
+    if (props.activeOutputView === "text" && !textResult.value) {
+      const result = props.activeTab.result;
+      const hasGrid = !!result?.columns.length && !result.server_message;
+      emit("update:activeOutputView", props.activeTab.id, !result || hasGrid ? "result" : defaultViewForResult(result));
+      return;
+    }
     if (props.activeOutputView === "graph" && !canShowGraphOutput.value) {
       emit("update:activeOutputView", props.activeTab.id, "result");
       return;
@@ -2168,8 +2194,9 @@ function toggleResultAutoSave() {
 
 function selectResultItem(item: (typeof visibleResultItems.value)[number]) {
   if (item.index !== (props.activeTab.activeResultIndex ?? 0)) dispatchBeforeResultTabSwitch();
-  queryStore.setActiveResultIndex(props.activeTab.id, item.index);
-  emit("update:activeOutputView", props.activeTab.id, "result");
+  const textMode = props.activeOutputView === "text";
+  queryStore.setActiveResultIndex(props.activeTab.id, item.index, { analyzeEditability: !textMode });
+  emit("update:activeOutputView", props.activeTab.id, textMode && textResult.value ? "text" : "result");
   const range = resultSourceRange(props.activeTab.sql, item.result, item.index, activeEffectiveDatabaseType.value, activeSqlStatementParameterOptions.value) ?? null;
   if (queryEditorRef.value) {
     nextTick(() => queryEditorRef.value?.previewStatementRange(range));
@@ -2544,6 +2571,7 @@ defineExpose({
                   :tab-id="activeTab.id"
                   :connection-id="activeTab.connectionId"
                   :prefetch-completion="activeTab.mode === 'query' && !activeTab.sourceView"
+                  :preview-sqlcmd="activeEffectiveDatabaseType === 'sqlserver' && activeTab.mode === 'query' && !activeTab.sourceView && !activeTab.objectSource ? previewSqlcmd : undefined"
                   :catalog="activeTab.catalog"
                   :database="activeTab.database"
                   :schema="activeTab.schema"
@@ -2744,7 +2772,7 @@ defineExpose({
                   :busy="resultBatchBusy"
                   :can-export-xlsx="activeOutputView === 'result' && redisResultViewMode === 'grid' && !!activeTab.result && hasTabularResult && !activeElasticsearchJsonResponse"
                   :active-index="activeTab.activeResultIndex ?? 0"
-                  :active="activeOutputView === 'result'"
+                  :active="activeOutputView === 'result' || activeOutputView === 'text'"
                   :connection-color="activeResultColor"
                   :display-mode="resultRunDisplayMode"
                   :has-sibling-run-tabs="resultRuns.length > 0"
@@ -3111,6 +3139,7 @@ defineExpose({
               <QueryResultViewSwitcher
                 :active-view="activeOutputView"
                 :can-show-result="canShowResultOutput"
+                :can-show-text="!!textResult"
                 :can-show-summary="hasExecutionSummary"
                 :can-show-chart="hasNumericData && !activeElasticsearchJsonResponse"
                 :can-show-graph="canShowGraphOutput"
@@ -3309,6 +3338,13 @@ defineExpose({
 
             <RedisQueryConsoleOutput v-else-if="activeOutputView === 'result' && redisResultViewMode === 'console' && canShowRedisConsoleOutput" :result="activeTab.result" :results="activeTab.results" :loading="activeTab.isExecuting" />
 
+            <section v-else-if="activeOutputView === 'text' && textResult" class="flex min-h-0 min-w-0 flex-1 flex-col" :aria-label="t('tabs.resultText')">
+              <p v-if="textResult.truncated || textResult.has_more || textResult.page_has_more || (textResult.sqlPage?.executedOffset ?? activeTab.resultExecutedPageOffset ?? 0) > 0" class="px-3 pt-2 text-xs text-muted-foreground">
+                {{ t("tabs.loadedResultText", { count: textResult.rows.length }) }}
+              </p>
+              <p v-if="textResult.large_value_cells?.length" class="px-3 pt-2 text-xs text-muted-foreground">{{ t("tabs.previewResultText") }}</p>
+              <textarea readonly spellcheck="false" wrap="off" :aria-label="t('tabs.resultText')" class="min-h-0 w-full flex-1 resize-none overflow-auto bg-background p-3 font-mono text-xs text-foreground" :value="resultText" />
+            </section>
             <QueryMessagesView v-else-if="activeOutputView === 'messages'" class="flex-1 min-h-0" :messages="resultMessages" />
 
             <template v-else>
@@ -3413,6 +3449,7 @@ defineExpose({
                   <QueryResultViewSwitcher
                     :active-view="activeOutputView"
                     :can-show-result="canShowResultOutput"
+                    :can-show-text="!!textResult"
                     :can-show-summary="hasExecutionSummary"
                     :can-show-chart="hasNumericData && !activeElasticsearchJsonResponse"
                     :can-show-graph="canShowGraphOutput"
@@ -4285,6 +4322,9 @@ defineExpose({
       <ProcessListPanel :key="activeTab.id" :connection="activeConnection" />
     </template>
 
+    <template v-else-if="activeTab.mode === 'sqlserver-agent' && activeConnection">
+      <SqlServerAgentPanel :key="activeTab.id" :view="activeTab.sqlServerAgentView ?? 'jobs'" :connection="activeConnection" :tab-id="activeTab.id" />
+    </template>
     <template v-else-if="activeTab.mode === 'sqlserver-trace' && activeConnection">
       <SqlServerActivityTracePanel :key="activeTab.id" :connection="activeConnection" :tab-id="activeTab.id" />
     </template>

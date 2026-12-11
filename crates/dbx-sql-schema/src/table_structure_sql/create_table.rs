@@ -366,6 +366,12 @@ fn build_create_table_sql_impl(
         column_definitions.push(format!("{constraint}PRIMARY KEY ({pk_list})"));
     }
 
+    if let Some(constraints) = &options.sql_server_constraints {
+        match super::sqlserver_constraints::create_clauses(&options, constraints) {
+            Ok(clauses) => column_definitions.extend(clauses),
+            Err(error) => return TableStructureSqlResult { statements: vec![], warnings: vec![error] }.into(),
+        }
+    }
     if let Some((_, definition)) = &inline_auto_index {
         column_definitions.push(definition.clone());
     }
@@ -566,5 +572,6 @@ fn build_create_table_sql_impl(
         sql: TableStructureSqlResult { statements, warnings },
         trigger_operations,
         oracle_trigger_contract,
+        sql_server_constraint_contract: options.sql_server_constraints.as_ref().map(|_| 1),
     }
 }

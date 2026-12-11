@@ -90,6 +90,8 @@ Menu availability is therefore more meaningful than a static database name list.
 
 Redis, MongoDB, search, vector, HBase, configuration-center, and message-queue workspaces do not use relational SQL file execution. Some SQL engines support query and browse workflows without structure editing, import, or transfer.
 
+Choose **More → Open SQL Server plan files** to inspect local plans offline. Open a baseline `.sqlplan` and, for comparison, a second file. If multiple statements match, choose the pair to compare. The comparison shows how operators and their properties differ at each position in the two trees. **Save as .sqlplan** preserves the entire original file, including its encoding. Opening a file requires no database connection.
+
 ### Import and Transfer
 
 [Table Import](/en/docs/table-import) and [Data Transfer](/en/docs/data-transfer) filter connections by capability. Cross-engine paths also depend on type mapping, keys, identity columns, schemas, and target DDL support.
@@ -99,6 +101,24 @@ Redis, MongoDB, search, vector, HBase, configuration-center, and message-queue w
 - [Database Export](/en/docs/database-export) is a capability-driven logical SQL export
 - [Database Backup](/en/docs/database-backup) currently schedules consistent MySQL, PostgreSQL, and openGauss backups in Desktop only
 - Cloud Sync and configuration export migrate DBX settings, not business database contents
+
+### SQL Server Linked Server Mappings
+
+Open **Server Objects → Linked Servers** to create a link or edit its properties. For local logins without an explicit mapping, you can block the connection, connect without a security context, use the current login’s identity, or use a specified remote account. Each additional mapping requires a local login name. The script preview hides passwords and the entire provider string. Credential changes require a native connection with verified TLS.
+
+For SQL Server 2022 and later, use **Other data source** to select an OLE DB provider installed on the source instance. With SQL Server 2025 and MSOLEDBSQL 19, supply the deployment’s encryption setting, such as `Encrypt=Mandatory`, in **Provider string**. That setting controls the connection from the source server to the remote server. DBX separately verifies the source server’s certificate when submitting credentials. [Microsoft’s provider version notes](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-addlinkedserver-transact-sql?view=sql-server-ver17)
+
+When the source instance supports remote procedure transaction promotion, **Server Options** lets you control whether a remote procedure call promotes a local transaction to a distributed transaction. Keep the server default when creating a link to inherit SQL Server’s setting. An existing link shows this option when its current value is readable.
+
+The legacy JDBC driver lists links visible to the connected login. Use the native driver to expand remote catalogs, schemas and tables. The sidebar distinguishes an empty directory, denied access, unsupported browsing and lookup failures. Refresh the affected node to retry a read.
+
+If a save fails partway or the response is lost, keep the dialog open to compare your request with the current catalog. The dialog shows how many preceding operations the server acknowledged when that count is available. **Check catalog again** only reads the selected link. After reviewing the differences, reopen the link from the tree to change any remaining items. The catalog cannot verify a password, and a login with limited visibility may not see an existing mapping.
+
+### SQL Server Agent jobs and activity
+
+Expand **SQL Server Agent** under an instance. Open **Jobs** for definitions, steps and schedules, or **Job Activity Monitor** to view all jobs visible to the connected login. Select a job and open **History** to see the failed step, elapsed time, number of retries and server message together. If the Agent service stops, definitions and history remain available according to the login’s read permissions. Refresh activity and history after a start or stop request to see the outcome.
+
+Readers can inspect other owners’ job histories. Operators can also start, stop, enable or disable other owners’ local jobs. The server checks the current login and job again on the connection that submits a change. Editing a description sends only that property and preserves an enabled-state change made by another operator. [Microsoft’s SQL Server Agent role permissions](https://learn.microsoft.com/en-us/ssms/agent/sql-server-agent-fixed-database-roles)
 
 ### Native Job and Scheduler Management
 
@@ -173,6 +193,23 @@ In the connection form, choose **Auth → API Key** and paste the encoded Elasti
 API keys use the existing encrypted password storage and follow **Save password** (uncheck it for session-only credentials). Existing connections continue to use Basic username/password authentication. Switching authentication methods clears the credential field so you can enter the new credential.
 
 For CLI/MCP configurations, set `external_config.authType` to `"apiKey"` and put the encoded key in `password`; do not put the key in URL parameters or `external_config`.
+
+### SQL Server Microsoft Entra Sign-in
+
+To sign in to Azure SQL Database, Azure SQL Managed Instance or Synapse with your Microsoft Entra ID (Azure AD) account instead of a SQL login, set `authentication` in the URL parameters (or under **Parameters → authentication**):
+
+| Value | Sign-in |
+| --- | --- |
+| `ActiveDirectoryInteractive` | DBX opens your browser to sign in to Microsoft Entra, like DBeaver and other JDBC clients. No Azure CLI or app registration is needed. |
+| `ActiveDirectoryDefault` | DBX uses the account signed in to the Azure CLI or Azure Developer CLI. |
+
+The password is ignored for both. With `ActiveDirectoryInteractive`, a user name such as `name@example.com` pre-fills the browser, and the connection is refused unless you sign in as that account. Leave the user name empty to choose the account in the browser on every connection. Either way the account needs a database user (`CREATE USER [name@example.com] FROM EXTERNAL PROVIDER`).
+
+With `ActiveDirectoryInteractive`, DBX signs in as the public client app of the Microsoft JDBC driver and receives the browser redirect on a local `http://localhost` port. DBX keeps each account's tokens in memory and renews them without the browser until it exits; sign-ins without a user name are not kept. Guest users of another tenant cannot sign in this way yet.
+
+With `ActiveDirectoryDefault`, DBX asks the Azure CLI for an access token (`az account get-access-token`) and falls back to the Azure Developer CLI (`azd auth token`). Sign in once with `az login` (or `azd auth login`). DBX asks the CLI again for every new connection, so it always uses the account the CLI is signed in to at that moment. If the CLI is not on DBX's `PATH`, DBX also looks in the default install locations.
+
+Entra sign-in follows the same TLS rules as Windows authentication: the connection is always encrypted, never falls back to the legacy encryption modes and cannot be combined with `encrypt=false`. The server certificate is verified by default (`sslrootcert` and `hostNameInCertificate` apply as described below); add `trustServerCertificate=true` to accept any certificate while keeping TLS. `authentication` cannot be combined with `sqlserverAuth`, and Entra sign-in needs the default driver rather than Legacy mode. Environment service principals and managed identity are not supported yet.
 
 ### SQL Server Certificate Verification
 

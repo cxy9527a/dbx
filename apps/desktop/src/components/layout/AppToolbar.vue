@@ -53,6 +53,8 @@ import { safeLocalStorageGet, safeLocalStorageSet } from "@/lib/backend/safeStor
 
 const RecentClosedTabsDialog = defineAsyncComponent(() => import("@/components/tabs/RecentClosedTabsDialog.vue"));
 const showRecentClosedTabs = ref(false);
+const SqlPlanFileDialog = defineAsyncComponent(() => import("@/components/explain/SqlPlanFileDialog.vue"));
+const showSqlPlanFile = ref(false);
 
 const GithubIcon = {
   render() {
@@ -760,6 +762,15 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
   const items: ToolbarMenuItem[] = [];
   items.push({ value: "bookmarks", label: t("editor.bookmarks.workspaceTitle"), icon: BookMarked, action: () => emit("open-bookmarks"), disabled: false });
 
+  items.push({
+    value: "sql-plan-file",
+    label: t("sqlPlanFile.openTool"),
+    icon: FolderOpen,
+    action: () => {
+      showSqlPlanFile.value = true;
+    },
+  });
+
   if (props.hasClosedTabs && toolbarItems.value.recentClosedTabs) {
     items.push({
       value: "recent-closed-tabs",
@@ -1300,6 +1311,7 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
     >
 
     <WindowControls v-if="showControls" :is-maximized="isMaximized" @minimize="minimize" @toggle-maximize="toggleMaximize" @close="close" />
+    <SqlPlanFileDialog v-if="showSqlPlanFile" v-model:open="showSqlPlanFile" />
     <RecentClosedTabsDialog v-if="showRecentClosedTabs" v-model:open="showRecentClosedTabs" />
   </div>
 </template>

@@ -10,11 +10,12 @@ import type { useSettingsStore } from "@/stores/settingsStore";
 import type { ColumnInfo, ObjectSourceKind, TreeNode, TreeNodeType } from "@/types/database";
 import * as api from "@/lib/backend/api";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
-import { copyToClipboard } from "@/lib/common/clipboard";
+import { copyToClipboard, copyVerbatimToClipboard } from "@/lib/common/clipboard";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { gaussdbMTypeDisplayName } from "@/lib/table/postgresDataTypeHelp";
 import { displayColumnDataType } from "@/lib/database/postgresTypeDisplay";
 import { joinExportedDdls } from "@/lib/export/ddlExport";
+import { sqlServerStructureScript } from "@/lib/export/sqlServerStructureScript";
 import { promptExportSavePath } from "@/lib/export/exportPath";
 import { notifyExportComplete } from "@/lib/export/exportReveal";
 import { translateBackendError } from "@/i18n/backend-errors";
@@ -163,9 +164,13 @@ export function useSidebarTreeExportRuntime(options: SidebarTreeExportRuntimeOpt
     return undefined;
   }
 
-  function structureExportTargets(): Array<TreeNode & { connectionId: string; database: string }> {
+  function isSqlServer(connectionId: string) {
+    return effectiveDatabaseTypeForConnection(connectionStore.getConfig(connectionId)) === "sqlserver";
+  }
+
+  function structureExportTargets(includeSqlServerModules = false) {
     if (!("activeNode" in options)) return [];
-    return sidebarStructureExportTargets(options.activeNode.value, connectionStore.treeNodes, options.acceptedSelectionIds() ?? connectionStore.selectedTreeNodeIds);
+    return sidebarStructureExportTargets(options.activeNode.value, connectionStore.treeNodes, options.acceptedSelectionIds() ?? connectionStore.selectedTreeNodeIds, includeSqlServerModules ? isSqlServer : undefined);
   }
 
   function tableDataExportTargets(): TableExportSource[] {
@@ -207,12 +212,15 @@ export function useSidebarTreeExportRuntime(options: SidebarTreeExportRuntimeOpt
   }
 
   async function exportStructure() {
-    await loadStructurePreview(structureExportTargets());
+    await loadStructurePreview(structureExportTargets(true));
   }
 
   async function loadStructurePreview(targets: ReturnType<typeof structureExportTargets>) {
     if (!targets.length) return;
+    const includesModule = targets.some((target) => target.type === "procedure" || target.type === "function" || target.type === "trigger");
+    const orderedScript = (targets.length > 1 || includesModule) && targets.some((target) => isSqlServer(target.connectionId));
     const sameTargets =
+      !orderedScript &&
       targets.length === structureTargets.length &&
       targets.every((target, index) => {
         const previous = structureTargets[index];
@@ -231,6 +239,24 @@ export function useSidebarTreeExportRuntime(options: SidebarTreeExportRuntimeOpt
     structurePreviewDefaultFileName.value = targets.length === 1 ? `${targets[0]!.label}.sql` : "structures.sql";
     showStructurePreviewDialog.value = true;
     try {
+      if (orderedScript) {
+        const selection = structureTargets;
+        const connectionId = selection[0]!.connectionId;
+        const config = connectionStore.getConfig(connectionId);
+        if (!config || selection.some((target) => target.connectionId !== connectionId)) throw new Error("Select objects from one SQL Server connection per structure script");
+        const fingerprint = connectionConfigFingerprint(config);
+        const checkCurrent = () => {
+          if (requestId !== structureRequestId) throw new Error("Structure preview was closed or replaced");
+          const current = connectionStore.getConfig(connectionId);
+          if (!current || connectionConfigFingerprint(current) !== fingerprint) throw new Error(t("exportProgress.connectionChanged"));
+        };
+        await connectionStore.ensureConnected(connectionId);
+        checkCurrent();
+        const script = await sqlServerStructureScript(selection, checkCurrent);
+        checkCurrent();
+        structurePreviewSql.value = script;
+        return;
+      }
       for (const target of targets) {
         await connectionStore.ensureConnected(target.connectionId);
         if (requestId !== structureRequestId) return;
@@ -316,7 +342,8 @@ export function useSidebarTreeExportRuntime(options: SidebarTreeExportRuntimeOpt
   async function copyStructurePreview() {
     if (!structurePreviewSql.value) return;
     try {
-      await copyToClipboard(structurePreviewSql.value);
+      const copy = structureTargets.some((target) => isSqlServer(target.connectionId)) ? copyVerbatimToClipboard : copyToClipboard;
+      await copy(structurePreviewSql.value);
       toast(t("contextMenu.exportStructureCopied"), 2000);
     } catch (error: any) {
       toast(t("grid.copyFailed", { message: error?.message || String(error) }), 5000);

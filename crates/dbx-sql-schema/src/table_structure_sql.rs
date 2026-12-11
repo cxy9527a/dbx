@@ -18,6 +18,7 @@ mod oracle_foreign_keys;
 mod owner;
 mod partitions;
 mod postgres_foreign_table;
+mod sqlserver_constraints;
 mod starrocks_layout;
 mod starrocks_partition;
 mod transwarp;
@@ -74,6 +75,9 @@ pub fn build_table_structure_change_sql_plan(
     mut options: TableStructureSqlOptions,
     starrocks: Option<StarRocksAlterOptions>,
 ) -> TableStructureSqlPlan {
+    if let Some(constraints) = options.sql_server_constraints.take() {
+        return sqlserver_constraints::build_changes(options, constraints);
+    }
     if options.oracle_constraint_changes.is_some() {
         return oracle_constraints::build_changes(options).into();
     }
@@ -132,6 +136,7 @@ pub fn build_table_structure_change_sql_plan(
         sql: TableStructureSqlResult { statements, warnings },
         trigger_operations,
         oracle_trigger_contract,
+        sql_server_constraint_contract: None,
     }
 }
 

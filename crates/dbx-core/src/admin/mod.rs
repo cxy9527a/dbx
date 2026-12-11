@@ -4,4 +4,6 @@ pub mod mq;
 #[cfg(feature = "mq-admin")]
 pub mod mqtt;
 pub mod nacos;
+pub mod sqlserver_agent;
+pub mod sqlserver_linked;
 pub mod sqlserver_security;

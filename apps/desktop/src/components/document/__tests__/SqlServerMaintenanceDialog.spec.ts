@@ -3,10 +3,33 @@ import { createApp, nextTick, type App } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SqlServerMaintenanceSource } from "@/lib/database/sqlServerMaintenanceSql";
 
-const { api, store, guard } = vi.hoisted(() => ({
-  api: { executeQuery: vi.fn(), cancelQuery: vi.fn(), closeDatabaseConnection: vi.fn(), closeClientConnectionSession: vi.fn() },
-  store: { getConfig: vi.fn(), ensureConnected: vi.fn(), loadDatabases: vi.fn() },
+import type { SqlServerAgentOutcome, SqlServerAgentRequest } from "@/lib/sqlserver/sqlServerAgent";
+
+type BackupEditor = {
+  connectionId: string;
+  connectionName: string;
+  job: null;
+  detail: null;
+  backupDraft: { name: string; stepName: string; command: string };
+  canSave: () => boolean;
+  submitJob: (request: SqlServerAgentRequest) => Promise<SqlServerAgentOutcome | undefined>;
+};
+type EditorEmit = (event: "saved" | "close", name?: string) => void;
+const { api, store, guard, backupEditor } = vi.hoisted(() => ({
+  api: { executeQuery: vi.fn(), cancelQuery: vi.fn(), closeDatabaseConnection: vi.fn(), closeClientConnectionSession: vi.fn(), getSqlServerAgentOverview: vi.fn(), applySqlServerAgent: vi.fn() },
+  store: { getConfig: vi.fn(), ensureConnected: vi.fn(), loadDatabases: vi.fn(), connectionStateRevision: vi.fn() },
   guard: vi.fn(),
+  backupEditor: vi.fn<(props: BackupEditor, emit: EditorEmit) => void>(),
+}));
+vi.mock("@/components/admin/SqlServerAgentJobDialog.vue", () => ({
+  default: {
+    props: ["connectionId", "connectionName", "job", "detail", "backupDraft", "canSave", "submitJob"],
+    emits: ["close", "saved", "refresh"],
+    setup(props: BackupEditor, { emit }: { emit: EditorEmit }) {
+      backupEditor(props, emit);
+      return () => null;
+    },
+  },
 }));
 vi.mock("@/lib/backend/api", () => api);
 vi.mock("@/stores/connectionStore", () => ({ useConnectionStore: () => store }));
@@ -160,6 +183,9 @@ beforeEach(() => {
   changePosition = undefined;
   addedFilePosition = undefined;
   api.closeClientConnectionSession.mockResolvedValue(true);
+  api.getSqlServerAgentOverview.mockResolvedValue({ status: "available", canCreateJobs: true, jobs: [] });
+  api.applySqlServerAgent.mockResolvedValue({ status: "applied" });
+  store.connectionStateRevision.mockReturnValue(1);
   store.getConfig.mockReturnValue({ name: "Example", db_type: "sqlserver", read_only: false });
   guard.mockImplementation(async ({ execute }: { execute: () => Promise<unknown> }) => execute());
   api.executeQuery.mockImplementation(async (_connection: string, _database: string, sql: string) => {
@@ -266,6 +292,789 @@ afterEach(() => {
   app?.unmount();
   app = undefined;
   document.body.replaceChildren();
+});
+
+describe("multi-file STOPAT restore dialog", () => {
+  const names = ["full.bak", "early.trn", "logs.trn"];
+  const paths = names.map((name) => `D:\\Backup\\${name}`);
+  const stopTime = "2026-12-02T10:30:00";
+  const restoreStep = /^RESTORE (?:DATABASE|LOG) \[copy\] FROM DISK/im;
+  const targetRead = (sql: string) => sql.includes("LEFT JOIN sys.databases AS d ON d.name = N'copy'");
+  const labelRead = (path: string) => `RESTORE LABELONLY FROM DISK = N'${path}';`;
+  const headerRead = (path: string) => `RESTORE HEADERONLY FROM DISK = N'${path}';`;
+
+  function media(outcome: "online" | "standby" | "restoring" | "log failure" = "online") {
+    target = ["copy", 7];
+    const original = api.executeQuery.getMockImplementation()!;
+    const headers = names.map((_, i) => ({
+      Position: 1,
+      DatabaseName: "app",
+      BackupType: i ? 2 : 1,
+      BackupSetGUID: guid(10 + i),
+      FamilyGUID: guid(900),
+      FirstRecoveryForkID: guid(901),
+      RecoveryForkID: guid(901),
+      RecoveryModel: "FULL",
+      HasBulkLoggedData: false,
+      IsCopyOnly: false,
+      IsDamaged: false,
+      BackupSize: "12345",
+      FirstLSN: String(100 + i * 10),
+      LastLSN: String(110 + i * 10),
+      BackupStartDate: `2026-12-02T${["08", "10", "11"][i]}:00:00`,
+      BackupFinishDate: `2026-12-02T${["08", "10", "11"][i]}:05:00`,
+      LastValidRestoreTime: [null, "2026-12-02T09:50:00", "2026-12-02T10:50:00"][i],
+    }));
+    const labels = names.map((_, i) => ({ MediaSetId: guid(20 + i), MediaFamilyId: guid(30 + i), FamilyCount: 1, FamilySequenceNumber: 1 }));
+    const row = (record: object) => ({ columns: Object.keys(record), rows: [Object.values(record)] });
+    const offline = new Set<string>();
+    const applied: string[] = [];
+    const created = new Map<string, number>();
+    let standby = false;
+    api.executeQuery.mockImplementation(async (...args) => {
+      const sql = String(args[2]);
+      if (sql.includes("xp_dirtree")) return { columns: ["subdirectory", "depth", "file"], rows: names.map((name) => [name, 1, true]) };
+      const normalizedSql = sql.replaceAll("/", "\\").toLowerCase();
+      if (sql.includes("xp_fileexist") && paths.some((path) => normalizedSql.includes(`'${path.toLowerCase()}'`))) {
+        return { columns: ["File Exists", "File is a Directory", "Parent Directory Exists"], rows: [[1, 0, 1]] };
+      }
+      const command = sql.split("\n").find((line) => restoreStep.test(line)) ?? sql;
+      const i = paths.findIndex((path) => command.includes(`FROM DISK = N'${path}'`));
+      if (/^RESTORE (?:LABELONLY|HEADERONLY|FILELISTONLY)\b/.test(sql) && offline.has(paths[i]!)) {
+        return { execution_error: true, error: `Cannot open ${paths[i]}` };
+      }
+      if (sql.startsWith("RESTORE LABELONLY")) return row(labels[i]!);
+      if (sql.startsWith("RESTORE HEADERONLY")) return row(headers[i]!);
+      if (restoreStep.test(command)) {
+        const label = labels[i]!;
+        const ids = [label.MediaFamilyId, label.MediaSetId, headers[i]!.BackupSetGUID];
+        if (offline.has(paths[i]!) || !ids.every((id) => sql.includes(`'${id}'`))) return { error: "DBX_RESTORE_MEDIA_CHANGED" };
+        const session = String(args[5].clientSessionId);
+        const existing = sql.match(/ISNULL\(DB_ID\(N'copy'\), 0\) <> (\d+)/)?.[1];
+        if (existing && target?.[1] !== Number(existing)) return { error: "DBX_RESTORE_TARGET_CHANGED" };
+        if (sql.includes("IF DB_ID(N'copy') IS NOT NULL") && target) return { error: "DBX_RESTORE_TARGET_CHANGED" };
+        if (sql.includes("FROM #dbx_restore_target") && (!target || target[1] !== created.get(session))) return { error: "DBX_RESTORE_TARGET_CHANGED" };
+        if (i === 1 && outcome === "log failure") return { execution_error: true };
+        applied.push(sql);
+        if (i === 0 && !target) target = ["copy", 7];
+        if (sql.includes("INSERT INTO #dbx_restore_target")) created.set(session, target![1]);
+        standby = i === 2 && outcome === "standby";
+        targetState = i === 2 && (outcome === "online" || standby) ? 0 : 1;
+        return { rows: [] };
+      }
+      const result = await original(...args);
+      if (standby && targetRead(sql)) result.rows[0][4] = true;
+      return result;
+    });
+    return { headers, labels, offline, applied };
+  }
+
+  async function selectChain() {
+    await chooseRestore(names[0]);
+    await fill("database", "copy");
+    for (const name of ["logs.trn", "early.trn"]) {
+      await click(key("addRestoreSource"));
+      await pick(name);
+    }
+    const boxes = [...document.querySelectorAll<HTMLInputElement>(`[role="region"][aria-label="${key("backupSets")}"] input[type="checkbox"]`)];
+    expect(boxes).toHaveLength(3);
+    for (const box of boxes) {
+      if (!box.checked) box.click();
+      await settle();
+    }
+    expect(input("database").value).toBe("copy");
+    const toggle = [...document.querySelectorAll("label")].find((label) => label.textContent?.trim() === key("restoreToTime"));
+    toggle!.querySelector("input")!.click();
+    await settle();
+    await fill("stop-at", stopTime);
+    if (target) await consent();
+  }
+
+  function expectReadOnly() {
+    expect(statements()).toEqual([]);
+    expect(calls().filter((sql) => /\b(?:RESTORE\s+(?:DATABASE|LOG)|ALTER\s+DATABASE|BACKUP\s+(?:DATABASE|LOG)|INSERT\s+INTO|UPDATE\s+\[|DELETE\s+FROM)\b/i.test(sql))).toEqual([]);
+    expect(api.closeDatabaseConnection).not.toHaveBeenCalled();
+    expect(api.closeClientConnectionSession).not.toHaveBeenCalled();
+  }
+
+  function expectChain(steps: string[]) {
+    expect(steps).toHaveLength(3);
+    for (const [i, batch] of steps.entries()) {
+      const sql = batch.split("\n").find((line) => restoreStep.test(line))!;
+      expect(sql).toMatch(i ? /^RESTORE LOG \[copy\]/i : /^RESTORE DATABASE \[copy\]/i);
+      expect(sql).toContain(`FROM DISK = N'${paths[i]}'`);
+      expect(sql).toMatch(/\bFILE\s*=\s*1\b/i);
+      expect(sql).toMatch(i === 2 ? /\bRECOVERY\b/ : /\bNORECOVERY\b/);
+      if (i) expect(sql.match(/\bSTOPAT\s*=\s*N?'([^']+)'/i)?.[1]?.replace(/\.0+$/, "")).toBe(stopTime);
+      for (const id of [guid(10 + i), guid(20 + i), guid(30 + i)]) expect(batch.slice(0, batch.indexOf(sql))).toContain(id);
+      expect(batch).toContain("DBX_RESTORE_TARGET_CHANGED");
+    }
+  }
+
+  async function preview() {
+    expect(button(key("previewRestore")).disabled).toBe(false);
+    await click(key("previewRestore"));
+    const panel = document.querySelector<HTMLElement>(`section[aria-label="${key("previewRestore")}"] pre`)!;
+    const sql = panel.textContent ?? "";
+    const steps = sql
+      .split("\n\n-- ")[0]!
+      .split("\nGO\n")
+      .filter((batch) => restoreStep.test(batch));
+    expectChain(steps);
+    for (const path of paths) expect(calls().some((query) => query.startsWith("RESTORE LABELONLY") && query.includes(path))).toBe(true);
+    expectReadOnly();
+    expect(guard).not.toHaveBeenCalled();
+    return steps;
+  }
+
+  it.each(["online", "restoring", "log failure"] as const)("replays the reviewed chain and checks the target before completion: %s", async (outcome) => {
+    media(outcome);
+    await selectChain();
+    const reviewed = await preview();
+    guard.mockImplementationOnce(async ({ execute }) => {
+      expectReadOnly();
+      return execute();
+    });
+    let releaseState: (() => void) | undefined;
+    const original = api.executeQuery.getMockImplementation()!;
+    const finalStep = reviewed[2]!;
+    api.executeQuery.mockImplementation(async (...args) => {
+      if (outcome === "online" && calls().includes(finalStep) && /FROM sys\.databases|JOIN sys\.databases/i.test(args[2]) && args[2].includes("N'copy'")) {
+        await new Promise<void>((resolve) => {
+          releaseState = resolve;
+        });
+        api.executeQuery.mockImplementation(original);
+      }
+      return original(...args);
+    });
+    await click(key("restore"));
+    if (outcome === "online") {
+      await vi.waitFor(() => expect(releaseState).toBeDefined());
+      expect(document.body.textContent).not.toContain(key("done"));
+      releaseState!();
+    }
+    await vi.waitFor(() => expect(api.closeClientConnectionSession).toHaveBeenCalledTimes(1));
+    expect(guard).toHaveBeenCalledTimes(1);
+    const request = guard.mock.calls[0]![0];
+    expect(request.scope).toBe("connection");
+    for (const step of reviewed) expect(request.reviewText).toContain(step);
+    const sent = statements().filter((sql) => /\bRESTORE\s+(?:DATABASE|LOG)\b/i.test(sql));
+    expect(sent).toEqual(outcome === "log failure" ? reviewed.slice(0, 2) : reviewed);
+    const session = mutations()[0]![5].clientSessionId;
+    expect(session).toBeTruthy();
+    expect(mutations().every(([connection, database, , , , options]) => connection === "c1" && database === "master" && options.clientSessionId === session)).toBe(true);
+    expect(api.closeClientConnectionSession).toHaveBeenCalledExactlyOnceWith("c1", "master", session);
+    if (outcome !== "log failure") {
+      const after = calls().slice(calls().lastIndexOf(sent[2]!) + 1);
+      expect(after.some((sql) => /sys\.databases/i.test(sql) && sql.includes("N'copy'") && /\bstate\b/i.test(sql))).toBe(true);
+    }
+    if (outcome === "online") expect(document.body.textContent).toContain(key("done"));
+    else {
+      expect(document.body.textContent).not.toContain(key("done"));
+      expect(store.loadDatabases).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([false, true])("rechecks backup history only for a timed restore when the medium is unchanged (timed: %s)", async (timed) => {
+    const { headers, applied } = media();
+    headers.forEach((header, i) => Object.assign(header, { TimeZone: i ? 32 : -64 }));
+    const original = api.executeQuery.getMockImplementation()!;
+    let hasHistory = true;
+    api.executeQuery.mockImplementation(async (...args) => (args[2].includes("FROM msdb.dbo.backupset") ? { columns: ["backup_set_uuid", "time_zone"], rows: hasHistory ? [[guid(10), 32]] : [] } : original(...args)));
+    await selectChain();
+    if (!timed) {
+      await tab("general");
+      const label = [...document.querySelectorAll("label")].find((node) => node.textContent?.trim() === key("restoreToTime"));
+      label!.querySelector("input")!.click();
+      await settle();
+    }
+    await click(key("previewRestore"));
+    expect(document.querySelector("section pre")?.textContent).toContain("RESTORE DATABASE [copy]");
+    expectReadOnly();
+    hasHistory = false;
+    await click(key("restore"));
+    if (timed) {
+      await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain(key("restoreTimeZoneChanged")));
+      expectReadOnly();
+    } else {
+      await vi.waitFor(() => expect(applied).toHaveLength(3));
+      expect(document.body.textContent).toContain(key("done"));
+    }
+  });
+
+  it.each(["media family", "backup GUID", "time boundary", "last LSN", "renamed target", "replacement target"] as const)("rechecks %s on guard approval before disconnecting or writing", async (change) => {
+    const { headers, labels } = media();
+    await selectChain();
+    await preview();
+    guard.mockImplementationOnce(async ({ execute }) => {
+      if (change === "media family") labels[2]!.MediaFamilyId = guid(987);
+      if (change === "backup GUID") headers[2]!.BackupSetGUID = guid(988);
+      if (change === "time boundary") headers[2]!.LastValidRestoreTime = "2026-12-02T10:51:00";
+      if (change === "last LSN") headers[2]!.LastLSN = "131";
+      if (change === "renamed target") target = ["renamed", 7];
+      if (change === "replacement target") target = ["copy", 8];
+      return execute();
+    });
+    await click(key("restore"));
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toBeTruthy());
+    expect(guard).toHaveBeenCalledTimes(1);
+    expectReadOnly();
+    expect(document.body.textContent).not.toContain(key("done"));
+  });
+
+  it.each([
+    ["RECOVERY", "online", "restoreTimeUnconfirmed"],
+    ["NORECOVERY", "restoring", "restoreTimeStaged"],
+    ["STANDBY", "standby", "restoreTimeStandby"],
+    ["STANDBY", "online", "restoreTimeUnconfirmed"],
+  ] as const)("checks %s against the reported %s state for legacy headers", async (recovery, outcome, message) => {
+    const { headers } = media(outcome);
+    for (const header of headers) header.LastValidRestoreTime = null;
+    await selectChain();
+    await changeRecovery(recovery);
+    await click(key("previewRestore"));
+    expect(document.querySelector("section pre")?.textContent).toContain(recovery);
+    expectReadOnly();
+    await click(key("restore"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain(key(message)));
+    expect(document.body.textContent).not.toContain(key("done"));
+    expect(statements().filter((sql) => restoreStep.test(sql))).toHaveLength(3);
+  });
+
+  it.each([false, true])("stops the legacy recovery sequence when SQL Server brings the target online (first candidate: %s)", async (earlyStop) => {
+    const { headers, applied } = media();
+    for (const header of headers) header.LastValidRestoreTime = null;
+    headers[1]!.BackupFinishDate = "2026-12-02T10:35:00";
+    await selectChain();
+    await click(key("previewRestore"));
+    const script = document.querySelector("section pre")!.textContent!;
+    const logs = script.split("\nGO\n").filter((batch) => /^RESTORE LOG /m.test(batch));
+    expect(logs).toHaveLength(2);
+    expect(logs.every((batch) => /RESTORE LOG .*\bRECOVERY\b.*STOPAT = '2026-12-02T10:30:00'/.test(batch))).toBe(true);
+    expect(logs[0]).not.toMatch(/^IF EXISTS .*state = 0 .* RETURN;/);
+    expect(logs[1]).toMatch(/^IF EXISTS .*database_id = 7 AND state = 0 AND is_in_standby = 0\) RETURN;/);
+    expectReadOnly();
+    const original = api.executeQuery.getMockImplementation()!;
+    api.executeQuery.mockImplementation(async (...args) => {
+      const result = await original(...args);
+      if (earlyStop && args[2] === logs[0]) targetState = 0;
+      return result;
+    });
+    await click(key("restore"));
+    await vi.waitFor(() => expect(api.closeClientConnectionSession).toHaveBeenCalledTimes(1));
+    expect(applied.filter((batch) => /^RESTORE LOG /m.test(batch))).toEqual(earlyStop ? logs.slice(0, 1) : logs);
+    expect(statements().at(-1)).toContain("SET MULTI_USER");
+    expect(document.body.textContent).toContain(key("restoreTimeUnconfirmed"));
+    expect(document.body.textContent).not.toContain(key("done"));
+  });
+
+  it("rejects a stripe before using it as a standalone full backup", async () => {
+    const { labels } = media();
+    labels[0]!.FamilyCount = 2;
+    await chooseRestore(names[0]);
+    expect(document.body.textContent).toContain(key("restoreStripedSource"));
+    expect(button(key("previewRestore")).disabled).toBe(true);
+    expectReadOnly();
+  });
+
+  it.each(["standby-file", "tail-log-file"])("reserves later sources against the %s output", async (field) => {
+    media();
+    await selectChain();
+    if (field === "standby-file") await changeRecovery("STANDBY");
+    else {
+      input("backup-tail").click();
+      await settle();
+    }
+    await fill(field, "d:/BACKUP/LOGS.TRN");
+    await click(key("previewRestore"));
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(key("newRestoreFileRequired"));
+    expectReadOnly();
+  });
+
+  it.each(["media", "target"] as const)("stops before the next log when its %s changes after the full restore", async (change) => {
+    const { labels, applied } = media();
+    await selectChain();
+    const reviewed = await preview();
+    const original = api.executeQuery.getMockImplementation()!;
+    api.executeQuery.mockImplementation(async (...args) => {
+      const result = await original(...args);
+      if (args[2] === reviewed[0]) {
+        if (change === "media") labels[1]!.MediaFamilyId = guid(987);
+        else target = ["copy", 8];
+      }
+      return result;
+    });
+    await click(key("restore"));
+    await vi.waitFor(() => expect(api.closeClientConnectionSession).toHaveBeenCalledTimes(1));
+    expect(statements().filter((sql) => restoreStep.test(sql))).toEqual(reviewed.slice(0, 1));
+    expect(applied).toEqual(reviewed.slice(0, 1));
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(key(change === "media" ? "restoreMediaChanged" : "restoreTargetChanged"));
+    expect(document.body.textContent).not.toContain(key("done"));
+  });
+
+  it.each(["target", "media"] as const)("rejects a late %s replacement inside the submitted batch", async (change) => {
+    const { labels, applied } = media();
+    await selectChain();
+    input("close-connections").click();
+    await settle();
+    const reviewed = await preview();
+    const step = change === "target" ? 0 : 2;
+    const original = api.executeQuery.getMockImplementation()!;
+    api.executeQuery.mockImplementation(async (...args) => {
+      if (args[2] === reviewed[step]) {
+        if (change === "target") target = ["copy", 8];
+        else labels[step]!.MediaFamilyId = guid(977);
+      }
+      return original(...args);
+    });
+    await click(key("restore"));
+    await vi.waitFor(() => expect(api.closeClientConnectionSession).toHaveBeenCalledTimes(1));
+    expect(statements()).toEqual(reviewed.slice(0, step + 1));
+    expect(applied).toEqual(reviewed.slice(0, step));
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(key(change === "target" ? "restoreTargetChanged" : "restoreMediaChanged"));
+    expect(store.loadDatabases).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("uses the identity captured by the first full restore for a new target (replaced: %s)", async (replacement) => {
+    const { applied } = media();
+    target = undefined;
+    await selectChain();
+    const reviewed = await preview();
+    expect(reviewed[0]).toContain("IF DB_ID(N'copy') IS NOT NULL");
+    expect(reviewed[0]).toContain("INSERT INTO #dbx_restore_target (database_id) VALUES (DB_ID(N'copy'))");
+    expect(reviewed.slice(1).every((batch) => batch.includes("FROM #dbx_restore_target WHERE database_id = DB_ID(N'copy')"))).toBe(true);
+    const original = api.executeQuery.getMockImplementation()!;
+    api.executeQuery.mockImplementation(async (...args) => {
+      if (replacement && args[2] === reviewed[1]) target = ["copy", 8];
+      return original(...args);
+    });
+    await click(key("restore"));
+    await vi.waitFor(() => expect(api.closeClientConnectionSession).toHaveBeenCalledTimes(1));
+    expect(applied).toEqual(replacement ? reviewed.slice(0, 1) : reviewed);
+    expect(statements()).toEqual(replacement ? reviewed.slice(0, 2) : reviewed);
+    expect(document.body.textContent).toContain(key(replacement ? "restoreTargetChanged" : "done"));
+    expect(api.closeDatabaseConnection).not.toHaveBeenCalled();
+  });
+
+  it("honors a stop while reading the first media label, before opening an execution session", async () => {
+    const { applied } = media();
+    await selectChain();
+    input("close-connections").click();
+    await settle();
+    await preview();
+    const original = api.executeQuery.getMockImplementation()!;
+    let release: (() => void) | undefined;
+    api.executeQuery.mockImplementation(async (...args) => {
+      if (args[2] === labelRead(paths[0]!)) {
+        await nextTick();
+        if (document.body.textContent?.includes(key("stopRestore")))
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+      }
+      return original(...args);
+    });
+    await click(key("restore"));
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await click(key("stopRestore"));
+    release!();
+    await vi.waitFor(() => expect(document.body.textContent).toContain(key("restoreStoppedBeforeApply")));
+    expectReadOnly();
+    expect(applied).toEqual([]);
+  });
+
+  it("resumes a paused chain when previously applied media has gone offline", async () => {
+    const { offline, applied } = media();
+    await selectChain();
+    input("prompt-before-backup").click();
+    await settle();
+    const reviewed = await preview();
+    await click(key("restore"));
+    for (let i = 0; i < 2; i++) {
+      await vi.waitFor(() => {
+        expect(applied).toHaveLength(i + 1);
+        expect(document.body.textContent).toContain(key("restorePaused"));
+      });
+      offline.add(paths[i]!);
+      const reads = calls().length;
+      await click(key("continueRestore"));
+      await vi.waitFor(() => expect(applied).toHaveLength(i + 2));
+      expect(calls().slice(reads)).not.toContain(headerRead(paths[i]!));
+    }
+    await vi.waitFor(() => expect(document.body.textContent).toContain(key("done")));
+    expect(applied).toEqual(reviewed);
+  });
+
+  it("rechecks the reviewed target after closing its database pool", async () => {
+    media();
+    await selectChain();
+    await preview();
+    api.closeDatabaseConnection.mockImplementationOnce(async () => {
+      target = ["copy", 8];
+    });
+    await click(key("restore"));
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain(key("restorePreviewAgain")));
+    expect(api.closeDatabaseConnection).toHaveBeenCalledExactlyOnceWith("c1", "copy");
+    expect(statements()).toEqual([]);
+  });
+
+  it("rejects a changed log boundary between preview and the restore click", async () => {
+    const { headers } = media();
+    await selectChain();
+    await preview();
+    headers[1]!.LastValidRestoreTime = "2026-12-02T09:51:00";
+    await click(key("restore"));
+    expectReadOnly();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBeTruthy();
+  });
+
+  it("requires a fresh preview after editing the reviewed target", async () => {
+    media();
+    await selectChain();
+    await preview();
+    await click(key("backToConfiguration"));
+    await tab("general");
+    await fill("database", "another_copy");
+    expect(document.querySelector(`section[aria-label="${key("previewRestore")}"] pre`)).toBeNull();
+    const restore = [...document.querySelectorAll("button")].find((item) => item.textContent?.trim() === key("restore"));
+    expect(!restore || restore.disabled).toBe(true);
+    expect(guard).not.toHaveBeenCalled();
+    expectReadOnly();
+  });
+
+  it("sends nothing when production guard approval is cancelled", async () => {
+    media();
+    await selectChain();
+    await preview();
+    guard.mockResolvedValueOnce(undefined);
+    await click(key("restore"));
+    expect(guard).toHaveBeenCalledTimes(1);
+    expectReadOnly();
+    expect(document.body.textContent).not.toContain(key("done"));
+  });
+
+  it.each(names)("blocks a file destination that aliases selected source %s", async (name) => {
+    media();
+    // Even a path registered to the replacement target must be reserved if it is a source.
+    catalog.push([7, `D:\\Backup\\${name}`]);
+    await selectChain();
+    await tab("files");
+    const field = document.querySelector<HTMLInputElement>('[data-slot="restore-file-path"] input')!;
+    field.value = `d:/BACKUP/${name.toUpperCase()}`;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    await click(key("previewRestore"));
+    expect(document.querySelector(`section[aria-label="${key("previewRestore")}"] pre`)).toBeNull();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBeTruthy();
+    expect(guard).not.toHaveBeenCalled();
+    expectReadOnly();
+  });
+});
+
+describe("scheduled backups from the maintenance dialog", () => {
+  const entry = key("scheduleBackup");
+  const openBackup = () => mount({ connectionId: "c1", mode: "backup", database: "app" });
+  async function openEditor() {
+    expect(button(entry).disabled).toBe(false);
+    await click(entry);
+    expect(backupEditor.mock.lastCall).toBeDefined();
+    return backupEditor.mock.lastCall!;
+  }
+  function jobRequest(command: string) {
+    return {
+      kind: "saveJob",
+      jobId: null,
+      name: "Edited nightly job",
+      description: "Archive schedule",
+      enabled: true,
+      replaceSteps: false,
+      steps: [],
+      stepPlan: {
+        expectedVersion: null,
+        startStepId: 1,
+        steps: [
+          {
+            sourceStepId: null,
+            move: false,
+            definition: { name: "Edited step", database: "master", command, retryAttempts: 0, retryInterval: 0 },
+            onSuccessAction: 1,
+            onSuccessStepId: 0,
+            onFailAction: 2,
+            onFailStepId: 0,
+          },
+        ],
+      },
+      replaceSchedules: false,
+      schedules: [],
+      scheduleChanges: [
+        {
+          kind: "create",
+          schedule: {
+            scheduleId: null,
+            name: "Edited weekly schedule",
+            enabled: true,
+            freqType: 8,
+            freqInterval: 2,
+            freqSubdayType: 1,
+            freqSubdayInterval: 0,
+            freqRelativeInterval: 0,
+            freqRecurrenceFactor: 1,
+            activeStartDate: 20261214,
+            activeStartTime: 30405,
+            activeEndDate: 99991231,
+            activeEndTime: 235959,
+          },
+        },
+      ],
+    } satisfies SqlServerAgentRequest;
+  }
+  async function addPopupDevice() {
+    const dialog = [...document.querySelectorAll('[role="dialog"]')].at(-1)!;
+    [...dialog.querySelectorAll("button")].find((node) => node.textContent?.trim() === key("backupAdd"))!.click();
+    await settle();
+  }
+  function expectNoBackup() {
+    expect(statements()).toEqual([]);
+    expect(calls().some((sql) => /\bBACKUP (?:DATABASE|LOG) \[/i.test(sql))).toBe(false);
+  }
+
+  it("opens the selected differential filegroup and verifies the edited job and schedule before one save", async () => {
+    fileProbe = [1, 0, 1];
+    await openBackup();
+    await chooseOption("backup-type", "differential");
+    buttonByLabel(key("selectBackupFiles")).click();
+    await settle();
+    const archive = [...document.querySelectorAll("label")].find((label) => label.querySelector("span")?.textContent === "Archive")!;
+    archive.querySelector("input")!.click();
+    await nextTick();
+    expect(button("common.confirm").disabled).toBe(false);
+    await click("common.confirm");
+    await openBackupBrowser();
+    await fill("file", "weekly.bak");
+    await click(key("usePath"));
+    const destinations = [...destinationList().options].map((device) => device.text);
+    await tab("mediaOptions");
+    input("backup-checksum").click();
+    input("backup-verify").click();
+    await tab("backupOptions");
+    await fill("set-name", "Archive's backups");
+    await chooseOption("compression", "on");
+    expect(button(entry).disabled).toBe(true);
+    await consent();
+    const [editor, emit] = await openEditor();
+    expect(editor).toMatchObject({ connectionId: "c1", connectionName: "Example", job: null, detail: null, backupDraft: { name: "Archive's backups", stepName: key("backup") } });
+    expect(editor.canSave()).toBe(true);
+    const sql = editor.backupDraft.command;
+    expect(sql).toContain(`BACKUP DATABASE [app] FILEGROUP = N'Archive' TO ${destinations.map((path) => `DISK = N'${path}'`).join(", ")}`);
+    expect(sql).toContain("WITH NOINIT, DIFFERENTIAL, CHECKSUM, NAME = N'Archive''s backups', RETAINDAYS = 7, COMPRESSION");
+    expect(sql).toContain("RESTORE VERIFYONLY");
+    expect(guard).not.toHaveBeenCalled();
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+    expectNoBackup();
+
+    const request = jobRequest(`${sql}\n-- Operator's reviewed step`);
+    const submitted = structuredClone(request);
+    let approve!: () => void;
+    guard.mockImplementationOnce(async ({ execute }) => {
+      await new Promise<void>((resolve) => {
+        approve = resolve;
+      });
+      return execute();
+    });
+    const result = editor.submitJob(request);
+    await settle();
+    const { reviewText, scope, connection } = guard.mock.lastCall![0];
+    expect(scope).toBe("connection");
+    expect(connection.name).toBe("Example");
+    expect(reviewText).toContain(JSON.stringify(submitted, null, 2));
+    expect(reviewText).toContain(submitted.stepPlan.steps[0]!.definition.command);
+    expect(await editor.submitJob(request)).toMatchObject({ status: "rejected" });
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+    request.stepPlan.steps[0]!.definition.command = "SELECT 'unreviewed edit';";
+    request.scheduleChanges[0]!.schedule.activeStartTime = 0;
+    approve();
+    await expect(result).resolves.toEqual({ status: "applied" });
+    expect(api.getSqlServerAgentOverview.mock.calls).toEqual([["c1"], ["c1"]]);
+    expect(api.applySqlServerAgent).toHaveBeenCalledExactlyOnceWith("c1", submitted);
+    emit("saved", submitted.name);
+    await settle();
+    expect(document.querySelector('[role="status"]')?.textContent).toContain(key("backupJobSaved"));
+    expect(document.body.textContent).not.toContain(key("done"));
+    expectNoBackup();
+  });
+
+  it("keeps the log backup draft editable after guard cancellation and discards closed drafts", async () => {
+    await openBackup();
+    await chooseOption("backup-type", "log");
+    const [first, close] = await openEditor();
+    expect(first.backupDraft.command).toMatch(/^BACKUP LOG \[app\].*\.trn' WITH NOINIT/);
+    close("close");
+    await settle();
+    expect(guard).not.toHaveBeenCalled();
+    const [editor] = await openEditor();
+    const request = jobRequest(editor.backupDraft.command);
+    await expect(first.submitJob(request)).resolves.toMatchObject({ status: "rejected" });
+    guard.mockResolvedValueOnce(undefined);
+    await expect(editor.submitJob(request)).resolves.toBeUndefined();
+    expect(editor.canSave()).toBe(true);
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(api.getSqlServerAgentOverview).toHaveBeenCalledTimes(1);
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+    expectNoBackup();
+  });
+
+  it.each(["permission", "read-only", "driver", "server", "disconnected", "device", "backup setting"] as const)("rechecks %s after approval", async (change) => {
+    await openBackup();
+    const [editor] = await openEditor();
+    guard.mockImplementationOnce(async ({ execute }) => {
+      const config = store.getConfig("c1");
+      if (change === "permission") api.getSqlServerAgentOverview.mockResolvedValue({ status: "available", canCreateJobs: false, jobs: [] });
+      if (change === "read-only") config.read_only = true;
+      if (change === "driver") config.driver_profile = "sqlserver-legacy";
+      if (change === "server") config.host = "different-server";
+      if (change === "disconnected") store.connectionStateRevision.mockReturnValue(2);
+      if (change === "device") fileProbe = [1, 0, 1];
+      if (change === "backup setting") await chooseOption("backup-type", "log");
+      return execute();
+    });
+    const outcome = await editor.submitJob(jobRequest(editor.backupDraft.command));
+    const reason = change === "permission" ? key("backupSchedulePermission") : change === "read-only" ? key("readonly") : change === "driver" ? "sqlServerAgent.nativeRequired" : change === "device" ? key("backupPathChanged") : key("backupSourceChanged");
+    expect(outcome).toEqual({ status: "rejected", reason });
+    expect(guard).toHaveBeenCalledTimes(1);
+    if (change === "permission") expect(api.getSqlServerAgentOverview).toHaveBeenCalledTimes(2);
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+    expectNoBackup();
+  });
+
+  it.each(["denied", "Express", "legacy", "read-only"] as const)("explains %s at the entrance and preserves the immediate backup action", async (mode) => {
+    const config = store.getConfig("c1");
+    if (mode === "read-only") config.read_only = true;
+    if (mode === "legacy") config.driver_profile = "sqlserver-legacy";
+    if (mode === "denied") api.getSqlServerAgentOverview.mockResolvedValue({ status: "denied", reason: "msdb access denied" });
+    if (mode === "Express") api.getSqlServerAgentOverview.mockResolvedValue({ status: "unsupported", edition: "Express Edition" });
+    await openBackup();
+    const reason = mode === "denied" ? "msdb access denied" : mode === "Express" ? "Express Edition" : mode === "legacy" ? "sqlServerAgent.nativeRequired" : key("readonly");
+    expect(document.body.textContent).toContain(reason);
+    expect(button(entry).disabled).toBe(true);
+    await click(entry);
+    expect(backupEditor).not.toHaveBeenCalled();
+    expect(api.getSqlServerAgentOverview).toHaveBeenCalledTimes(mode === "legacy" || mode === "read-only" ? 0 : 1);
+    expect(button(key("backup")).disabled).toBe(mode === "read-only");
+    if (mode !== "read-only") {
+      await click(key("backup"));
+      expect(statements()).toEqual([expect.stringContaining("BACKUP DATABASE [app]")]);
+    }
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+  });
+
+  it.each(["format", "new disk overwrite", "tail", "url", "token"] as const)("explains why %s cannot recur without changing the chosen options", async (mode) => {
+    await openBackup();
+    if (mode === "tail") await chooseOption("backup-type", "log");
+    if (mode === "url") {
+      await chooseOption("backup-to", "url");
+      await openBackupBrowser();
+      await fill("backup-url", "https://account.blob.core.windows.net/container/app.bak");
+      await addPopupDevice();
+    } else if (mode === "token") {
+      await tab("backupOptions");
+      await fill("set-description", "Nightly $(ESCAPE_NONE(DATE))");
+    } else {
+      await tab("mediaOptions");
+      await chooseRadio(mode === "format" ? "true" : mode === "tail" ? "tail" : "overwrite");
+      if (mode === "tail") input("confirm-tail-log").click();
+      else await consent();
+      await settle();
+    }
+    const reasons = { format: "backupScheduleFormat", "new disk overwrite": "backupScheduleNewDisk", tail: "backupScheduleTail", url: "backupScheduleUrl", token: "backupScheduleTokens" };
+    expect(document.body.textContent).toContain(key(reasons[mode]));
+    expect(button(entry).disabled).toBe(true);
+    expect(button(key("backup")).disabled).toBe(false);
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+    expectNoBackup();
+  });
+
+  it("retains tape options and permits recurring overwrite only with a checked media name", async () => {
+    await openBackup();
+    await chooseOption("backup-to", "tape");
+    await openBackupBrowser();
+    await chooseOption("backup-device-choice", "\\\\.\\TAPE0");
+    await addPopupDevice();
+    await tab("mediaOptions");
+    input("tape-unload").click();
+    await consent();
+    const [append, close] = await openEditor();
+    expect(append.backupDraft.command).toContain("TO TAPE = N'\\\\.\\TAPE0' WITH NOINIT");
+    expect(append.backupDraft.command).toContain("UNLOAD, STATS = 10");
+    close("close");
+    await settle();
+    await chooseRadio("overwrite");
+    expect(document.body.textContent).toContain(key("backupScheduleTapeMedia"));
+    expect(button(entry).disabled).toBe(true);
+    const checkMedia = [...document.querySelectorAll("label")].find((label) => label.textContent?.trim() === key("checkMedia"))!;
+    checkMedia.querySelector("input")!.click();
+    await fill("existing-media-name", "Archive tape");
+    await consent();
+    const [overwrite] = await openEditor();
+    expect(overwrite.backupDraft.command).toContain("WITH INIT, NOSKIP, MEDIANAME = N'Archive tape'");
+    const request = jobRequest(overwrite.backupDraft.command);
+    await expect(overwrite.submitJob(request)).resolves.toEqual({ status: "applied" });
+    expect(api.applySqlServerAgent).toHaveBeenCalledExactlyOnceWith("c1", request);
+    expectNoBackup();
+  });
+
+  it("rejects Agent tokens introduced in a later edited step before requesting approval", async () => {
+    await openBackup();
+    const [editor] = await openEditor();
+    const request = jobRequest(editor.backupDraft.command);
+    const step = request.stepPlan.steps[0]!;
+    request.stepPlan.steps.push({ ...step, definition: { ...step.definition, command: "PRINT N'$(ESCAPE_NONE(DATE))';" } });
+    await expect(editor.submitJob(request)).resolves.toEqual({ status: "rejected", reason: key("backupScheduleTokens") });
+    expect(editor.canSave()).toBe(true);
+    expect(guard).not.toHaveBeenCalled();
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+    expectNoBackup();
+  });
+
+  it("keeps identity-guarded overwrites on confirmed existing disk media and rejects a replacement", async () => {
+    fileProbe = [1, 0, 1];
+    await openBackup();
+    await tab("mediaOptions");
+    await chooseRadio("overwrite");
+    await consent();
+    const [editor] = await openEditor();
+    expect(editor.backupDraft.command).toContain(`media_family_id = '${guid(42)}'`);
+    expect(editor.backupDraft.command).toContain("WITH INIT, SKIP");
+    const original = api.executeQuery.getMockImplementation()!;
+    api.executeQuery.mockImplementation((...args) => (args[2].startsWith("RESTORE LABELONLY") ? { columns: ["MediaSetId", "MediaFamilyId"], rows: [[guid(40), guid(99)]] } : original(...args)));
+    await expect(editor.submitJob(jobRequest(editor.backupDraft.command))).resolves.toEqual({ status: "rejected", reason: key("backupPathChanged") });
+    expect(api.applySqlServerAgent).not.toHaveBeenCalled();
+    expectNoBackup();
+  });
+
+  it.each(["unknown", "lost reply"] as const)("reads Agent jobs after %s and prevents resubmitting the same draft", async (mode) => {
+    await openBackup();
+    const [editor, close] = await openEditor();
+    const request = jobRequest(editor.backupDraft.command);
+    api.applySqlServerAgent.mockImplementationOnce(async () => {
+      api.getSqlServerAgentOverview.mockResolvedValue({ status: "available", canCreateJobs: true, jobs: [{ name: request.name }] });
+      if (mode === "lost reply") throw new Error("connection lost");
+      return { status: "unknown" };
+    });
+    if (mode === "lost reply") await expect(editor.submitJob(request)).rejects.toThrow("connection lost");
+    else await expect(editor.submitJob(request)).resolves.toEqual({ status: "unknown" });
+    await settle();
+    expect(editor.canSave()).toBe(false);
+    await expect(editor.submitJob(request)).resolves.toMatchObject({ status: "rejected" });
+    close("close");
+    await settle();
+    expect(document.body.textContent).toContain(key("backupScheduleListed"));
+    expect(document.body.textContent).not.toContain(key("backupJobSaved"));
+    expect(button(entry).disabled).toBe(true);
+    expect(api.getSqlServerAgentOverview.mock.calls).toEqual([["c1"], ["c1"], ["c1"]]);
+    expect(api.applySqlServerAgent).toHaveBeenCalledTimes(1);
+    expectNoBackup();
+  });
 });
 
 describe("SQL Server maintenance dialog", () => {

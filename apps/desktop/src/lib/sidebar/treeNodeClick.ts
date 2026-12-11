@@ -90,6 +90,10 @@ const toggleLeafNodeTypes = new Set<TreeNodeType>([
   "dameng-roles",
   "dameng-job-admin",
   "database-job-admin",
+  "sqlserver-agent-jobs",
+  "sqlserver-agent-activity",
+  "sqlserver-database-users",
+  "sqlserver-database-roles",
   "postgres-aggregate-functions",
 ]);
 // These are application entry points rather than database objects. They should
@@ -98,12 +102,16 @@ const toggleLeafNodeTypes = new Set<TreeNodeType>([
 const directNavigationTreeNodeTypes = new Set<TreeNodeType>(["consul-root", "consul-overview", "etcd-root", "etcd-dashboard", "etcd-access-control", "nacos-namespace", "nacos-access-control", "meilisearch-system", "dameng-job-admin", "database-job-admin", "postgres-aggregate-functions"]);
 const repeatableNavigationTreeNodeTypes = new Set<TreeNodeType>(["etcd-root", "etcd-dashboard", "etcd-access-control", "nacos-namespace", "nacos-access-control"]);
 
+export function isSqlServerDatabasePrincipalShortcut(type: TreeNodeType): boolean {
+  return type === "sqlserver-database-users" || type === "sqlserver-database-roles";
+}
+
 export function isDirectNavigationTreeNode(type: TreeNodeType): boolean {
-  return directNavigationTreeNodeTypes.has(type);
+  return directNavigationTreeNodeTypes.has(type) || isSqlServerDatabasePrincipalShortcut(type);
 }
 
 export function isRepeatableNavigationTreeNode(type: TreeNodeType): boolean {
-  return repeatableNavigationTreeNodeTypes.has(type);
+  return repeatableNavigationTreeNodeTypes.has(type) || isSqlServerDatabasePrincipalShortcut(type);
 }
 
 export function shouldActivateTreeNodeOnSingleClick(type: TreeNodeType, activation: SidebarActivation = "single"): boolean {

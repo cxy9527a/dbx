@@ -63,6 +63,7 @@ function isBottomConnectionUtilityNode(child: TreeNode): boolean {
     child.type === "dameng-roles" ||
     child.type === "dameng-job-admin" ||
     child.type === "group-tablespaces" ||
+    child.type === "sqlserver-agent" ||
     child.type === "sqlserver-security"
   );
 }

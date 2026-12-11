@@ -1,6 +1,7 @@
 import type { ConnectionConfig, DatabaseType, QueryResult } from "@/types/database";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import type { DiagnosticEngine } from "./sessionDiagnostics";
+import { buildSqlServerKillSessionSql, buildSqlServerLockDetailsSql, isSqlServerProcessListCompatibilityError, mapSqlServerProcessRows, SQLSERVER_PROCESS_LIST_LEGACY_SQL, SQLSERVER_PROCESS_LIST_SQL } from "./sqlServerProcessList";
 import { buildXuguKillTransactionSql, mapXuguTransactionRows, XUGU_OWN_SESSION_SQL, XUGU_TRANSACTION_LIST_SQL, xuguTransactionKey } from "./xuguProcessList";
 import { buildCancelQuerySql as buildMysqlCancelQuerySql, buildTerminateSessionSql as buildMysqlTerminateSessionSql, mapProcessRows as mapMysqlProcessRows, PROCESS_LIST_SQL as MYSQL_PROCESS_LIST_SQL, supportsProcessList as supportsMysqlProcessList } from "./mysqlProcessList";
 import {
@@ -239,6 +240,36 @@ const KINGBASE_DRIVER: ProcessListDriver = {
   fallbackTerminateSessionResultError: kingbasePgTerminateSessionResultError,
 };
 
+const SQLSERVER_DRIVER: ProcessListDriver = {
+  listSql: SQLSERVER_PROCESS_LIST_SQL,
+  fallbackListSql: SQLSERVER_PROCESS_LIST_LEGACY_SQL,
+  shouldUseFallbackListSql: isSqlServerProcessListCompatibilityError,
+  ownSessionSql: "SELECT @@SPID",
+  useClientSession: true,
+  database: "master",
+  productionGuardScope: "connection",
+  columns: [
+    { key: "id", labelKey: "processList.colPid", mono: true, numeric: true },
+    { key: "user", labelKey: "processList.colUser" },
+    { key: "db", labelKey: "processList.colDb" },
+    { key: "host", labelKey: "processList.colHost" },
+    { key: "app", labelKey: "processList.colApp" },
+    { key: "state", labelKey: "processList.colState" },
+    { key: "wait", labelKey: "processList.colWait" },
+    { key: "blockedBy", labelKey: "processList.colBlockedBy", mono: true, numeric: true },
+    { key: "time", labelKey: "processList.colTime", mono: true, numeric: true },
+    { key: "cpu", labelKey: "processList.colCpu", mono: true, numeric: true },
+    { key: "reads", labelKey: "processList.colReads", mono: true, numeric: true },
+    { key: "query", labelKey: "processList.colQuery", mono: true, wide: true },
+  ],
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapSqlServerProcessRows,
+  buildTerminateSessionSql: buildSqlServerKillSessionSql,
+  buildLockDetailsSql: buildSqlServerLockDetailsSql,
+  supportsBatchTerminate: false,
+};
+
 const XUGU_COLUMNS: ProcessColumn[] = [
   { key: "nodeId", labelKey: "processList.transactionNode", mono: true, numeric: true },
   { key: "transactionId", labelKey: "processList.transactionId", mono: true },
@@ -315,6 +346,7 @@ export function resolveProcessListDriver(dbType: DatabaseType | undefined): Proc
   if (dbType === "xugu") return XUGU_DRIVER;
   if (dbType === "oracle") return ORACLE_DRIVER;
   if (dbType === "oceanbase-oracle") return OCEANBASE_ORACLE_DRIVER;
+  if (dbType === "sqlserver") return SQLSERVER_DRIVER;
   return null;
 }
 

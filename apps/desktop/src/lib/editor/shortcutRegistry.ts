@@ -993,7 +993,7 @@ function hasExplicitShortcut(settings: Partial<ShortcutSettings> | undefined, ac
   return !!settings && Object.prototype.hasOwnProperty.call(settings, actionId) && typeof settings[actionId] === "string";
 }
 
-function shortcutsUseSameKeys(first: string, second: string, platform = globalThis.navigator?.platform || ""): boolean {
+export function shortcutsUseSameKeys(first: string, second: string, platform = globalThis.navigator?.platform || ""): boolean {
   if (isModifierDoubleTapShortcut(first) || isModifierDoubleTapShortcut(second)) return matchesModifierDoubleTapShortcut(first, second, platform);
   const comparisonKey = (shortcut: string) =>
     formatShortcut(shortcut, platform)
@@ -1088,9 +1088,25 @@ export function normalizeShortcutSettings(settings?: Partial<ShortcutSettings>, 
   return { ...resolveNormalizedShortcutEntry(settings, platform).result };
 }
 
-export type ShortcutPreset = "dbx" | "jetbrains" | "eclipse";
+export type ShortcutPreset = "dbx" | "jetbrains" | "eclipse" | "ssms";
 
 export function shortcutSettingsForPreset(preset: ShortcutPreset, platform = globalThis.navigator?.platform || ""): ShortcutSettings {
+  if (preset === "ssms") {
+    // SSMS uses physical Ctrl, including for Replace (Cmd+H hides the app on macOS).
+    return normalizeShortcutSettings(
+      {
+        executeSql: "F5",
+        refreshData: "Alt+F5",
+        toggleResultsPane: "Ctrl+R",
+        replace: "Ctrl+H",
+        redo: "Ctrl+Y",
+        toggleBookmark: "Ctrl+K Ctrl+K",
+        nextBookmark: "Ctrl+K Ctrl+N",
+        previousBookmark: "Ctrl+K Ctrl+P",
+      },
+      platform,
+    );
+  }
   if (preset === "jetbrains") {
     const mac = isMacShortcutPlatform(platform);
     return normalizeShortcutSettings(

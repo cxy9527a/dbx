@@ -6,13 +6,11 @@ import { Button } from "@/components/ui/button";
 import LightTooltip from "@/components/ui/LightTooltip.vue";
 import * as api from "@/lib/backend/api";
 import { createFrontendPluginRegistry, type PluginContributionEntry } from "@/lib/plugins/frontendPlugin";
-import type { InstalledPlugin, PluginResultViewContribution } from "@/types/database";
-
-type OutputView = "result" | "graph" | "summary" | "explain" | "chart" | "messages" | "profile";
+import type { InstalledPlugin, PluginResultViewContribution, TabOutputView } from "@/types/database";
 
 const props = withDefaults(
   defineProps<{
-    activeView: OutputView;
+    activeView: TabOutputView;
     canShowExplain: boolean;
     canShowProfile: boolean;
     canExportArchive: boolean;

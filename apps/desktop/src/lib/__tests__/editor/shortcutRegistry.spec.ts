@@ -19,11 +19,40 @@ import {
   selectionOccurrenceDefaultShortcut,
   selectLineEndsDefaultShortcut,
   SHORTCUT_DEFINITIONS,
+  shortcutSettingsForPreset,
   shortcutToCodeMirrorKey,
   toggleAiPanelDefaultShortcut,
   type ShortcutActionId,
   type ShortcutSettings,
 } from "@/lib/editor/shortcutRegistry";
+
+describe("SSMS shortcut preset", () => {
+  it.each(["Win32", "Linux x86_64", "MacIntel"])("keeps its bindings reachable after settings are saved on %s", (platform) => {
+    const shortcuts = shortcutSettingsForPreset("ssms", platform);
+    const bindings = {
+      executeSql: "F5",
+      refreshData: "Alt+F5",
+      toggleResultsPane: "Ctrl+R",
+      replace: "Ctrl+H",
+      redo: "Ctrl+Y",
+      toggleBookmark: "Ctrl+K Ctrl+K",
+      nextBookmark: "Ctrl+K Ctrl+N",
+      previousBookmark: "Ctrl+K Ctrl+P",
+    } as const;
+    expect(shortcuts).toMatchObject(bindings);
+    expect(normalizeShortcutSettings(shortcuts, platform)).toEqual(shortcuts);
+    const crossScope = findCrossScopeShortcutConflicts(shortcuts, platform);
+    for (const id of Object.keys(bindings) as (keyof typeof bindings)[]) {
+      expect(findShortcutConflict(id, shortcuts[id], shortcuts, platform)).toBeNull();
+      expect(crossScope[id]).toBeUndefined();
+    }
+    expect(formatShortcut(shortcuts.explainSql, platform)).not.toBe("Ctrl+L");
+  });
+
+  it.each(["dbx", "jetbrains", "eclipse"] as const)("keeps %s execution, refresh and replace bindings", (preset) => {
+    expect(shortcutSettingsForPreset(preset, "Win32")).toMatchObject({ executeSql: "Mod+Enter", refreshData: "F5", toggleResultsPane: "", replace: "Mod+R" });
+  });
+});
 
 describe("shortcutRegistry editor actions", () => {
   const formatterEditorActionIds: ShortcutActionId[] = [

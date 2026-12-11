@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   save: vi.fn(),
+  saveNative: vi.fn(),
   toast: vi.fn(),
 }));
 
@@ -45,6 +46,7 @@ vi.mock("@/components/explain/ExplainPlanDiagram.vue", () => ({ default: passthr
 vi.mock("@/components/explain/ExplainPlanNodeTree.vue", () => ({ default: passthrough("div") }));
 vi.mock("@/composables/useToast", () => ({ useToast: () => ({ toast: mocks.toast }) }));
 vi.mock("@/i18n/backend-errors", () => ({ translateBackendError: () => "translated error" }));
+vi.mock("@/lib/diagram/sqlPlanFile", () => ({ saveSqlPlanFile: mocks.saveNative }));
 vi.mock("@/lib/export/explainPlanExport", () => ({
   EXPLAIN_PLAN_EXPORT_COLUMN_KEYS: ["explain.node", "explain.relation", "explain.index", "explain.cost", "explain.rows", "explain.details"],
   saveExplainPlanExport: mocks.save,
@@ -105,7 +107,33 @@ describe("ExplainPlanViewer export", () => {
       legendHeat: "explain.legendHeat",
       legendEdge: "explain.legendEdge",
     });
+    expect(root!.textContent).not.toContain("sqlPlanFile.saveAs");
+    expect(mocks.saveNative).not.toHaveBeenCalled();
     expect(mocks.toast).toHaveBeenCalledWith("grid.exported");
+  });
+
+  it("saves the original offline file without offering structured exports", async () => {
+    const sqlPlanBytes = Uint8Array.of(255, 254);
+    mocks.saveNative.mockResolvedValueOnce(true);
+    await mountViewer({ plan: { ...plan, databaseType: "sqlserver" }, sqlPlanBytes, sqlPlanFileName: "sample.sqlplan" });
+    for (const label of ["grid.export", "diagram.exportSvg", "diagram.exportPng", "grid.exportHtml", "grid.exportCsv", "grid.exportXlsx"]) {
+      expect(root!.textContent).not.toContain(label);
+    }
+    exportItem("sqlPlanFile.saveAs").click();
+    await vi.waitFor(() => expect(mocks.toast).toHaveBeenCalledWith("grid.exported"));
+    expect(mocks.saveNative).toHaveBeenCalledWith(plan.raw, sqlPlanBytes, "sample.sqlplan");
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("allows native save without nodes and silently handles cancellation", async () => {
+    mocks.saveNative.mockResolvedValueOnce(false);
+    await mountViewer({ plan: { ...plan, databaseType: "sqlserver", nodes: [] } });
+    const button = exportItem("sqlPlanFile.saveAs");
+    expect(button.disabled).toBe(false);
+    button.click();
+    await vi.waitFor(() => expect(mocks.saveNative).toHaveBeenCalledWith(plan.raw, undefined, undefined));
+    expect(button.disabled).toBe(false);
+    expect(mocks.toast).not.toHaveBeenCalled();
   });
 
   it("does not report success when the save dialog is canceled", async () => {

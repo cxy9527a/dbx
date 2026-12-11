@@ -4,7 +4,7 @@ import { pinnedTreeNodeIdentityMatches, type PinnedTreeNodeIdentity } from "@/li
 import { toMongoCollectionKind } from "@/lib/sidebar/mongoCollectionMutation";
 import { buildGroupedObjectTreeNodes, buildSimpleObjectTreeNodes, buildTableTreeNodes, compareDatabaseObjectNames, normalizeDatabaseObjectName } from "@/lib/table/tableTree";
 import { parseSlashDelimitedRegexQuery } from "@/lib/common/searchPattern";
-import { preservesExactTableIdentifier } from "@/lib/database/databaseObjectCapabilities";
+import { isSqlServerCatalogObject, preservesExactTableIdentifier } from "@/lib/database/databaseObjectCapabilities";
 import { exactOracleTriggerMetadata, exactOracleTriggerObjectMetadata, oracleTriggerIdentityKey } from "@/lib/database/oracleTriggerIdentity";
 
 export type ObjectBrowserRow = {

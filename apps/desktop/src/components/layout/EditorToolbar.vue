@@ -53,6 +53,8 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { catalogDatabaseOptionsKey, databaseAfterCatalogChange, normalizedQueryTabCatalog, queryCatalogSelectorVisible, selectedQueryCatalogName, useDatabaseOptions } from "@/composables/useDatabaseOptions";
 import { useSchemaOptions } from "@/composables/useSchemaOptions";
 import { connectionIconType } from "@/lib/connection/connectionPresentation";
+import { supportsSqlServerStatistics } from "@/lib/connection/sqlServerLegacyCompatibility";
+import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { canClearDefaultDatabase, formatDatabaseLabel, isDefaultDatabase } from "@/lib/database/defaultDatabase";
 import { isSingleDatabase, supportsClearableQuerySchema, supportsSqlInListPaste, supportsTransaction as supportsTransactionFeature } from "@/lib/database/databaseCapabilities";
 import { supportsQueryExecution } from "@/lib/database/databaseFeatureSupport";
@@ -381,6 +383,10 @@ const executeShortcutDisplay = computed(() => formatShortcutDisplay(settingsStor
 const executeShortcutTooltip = computed(() => t("toolbar.executeShortcut", { shortcut: executeShortcutDisplay.value }));
 const executeAllShortcutTooltip = computed(() => formatShortcutTooltip(t("toolbar.executeAllSql"), settingsStore.editorSettings.shortcuts.executeAllSql));
 const executeInNewResultTabTooltip = computed(() => formatShortcutTooltip(t("settings.shortcutExecuteSqlInNewResultTab"), settingsStore.editorSettings.shortcuts.executeSqlInNewResultTab));
+const showSqlServerStatistics = computed(() => props.activeTab.mode === "query" && effectiveDatabaseTypeForConnection(props.activeConnection) === "sqlserver");
+const statisticsSupported = computed(() => supportsSqlServerStatistics(props.activeConnection));
+const statisticsEnabled = computed(() => statisticsSupported.value && props.activeTab.uiState?.sqlServerStatistics === true);
+const statisticsLabel = computed(() => t(statisticsSupported.value ? "toolbar.sqlServerStatistics" : "toolbar.sqlServerStatisticsUnavailable"));
 const previewButtonVisible = computed(() => props.canPreviewChanges ?? props.executableSqlMayContainDml);
 // DM calls it autotrace, Postgres EXPLAIN ANALYZE, SQL Server the actual execution
 // plan (SET STATISTICS XML); all three execute the statement.
@@ -713,6 +719,24 @@ defineExpose({
           </Button>
         </TooltipTrigger>
         <TooltipContent>{{ executeInNewResultTabTooltip }}</TooltipContent>
+      </Tooltip>
+      <Tooltip v-if="showSqlServerStatistics">
+        <TooltipTrigger as-child>
+          <span class="inline-flex shrink-0" :tabindex="statisticsSupported ? undefined : 0" :aria-label="statisticsSupported ? undefined : statisticsLabel">
+            <Button
+              variant="ghost"
+              class="h-6 px-1.5 text-xs"
+              :class="statisticsEnabled && 'bg-accent text-accent-foreground'"
+              :aria-label="statisticsLabel"
+              :aria-pressed="statisticsEnabled"
+              :disabled="!statisticsSupported || activeTab.isExecuting || activeTab.isCancelling || activeTab.isExplaining"
+              @mousedown.prevent
+              @click="queryStore.updateTabUiState(activeTab.id, { sqlServerStatistics: !statisticsEnabled })"
+              >IO/TIME</Button
+            >
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>{{ statisticsLabel }}</TooltipContent>
       </Tooltip>
       <Tooltip v-if="showPreviewButton">
         <TooltipTrigger as-child>

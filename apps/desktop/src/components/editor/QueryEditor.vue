@@ -76,6 +76,7 @@ import { executableScriptFromStatement, executableStatementRangeAtCursor, execut
 import { statementNavigationTarget, type StatementNavigationDirection } from "@/lib/sql/statementNavigation";
 
 import { looksLikeDmlStatement } from "@/lib/sql/dmlChangePreview";
+import { parseSqlServerEditor } from "@/lib/sql/sqlServerParseOnly";
 
 import { canFormatSqlForDatabaseType, formatSqlText, compressSqlText, type SqlFormatterDiagnostic } from "@/lib/sql/sqlFormatter";
 import { parseSqlFormatError, type SqlFormatErrorDetail } from "@/lib/sql/sqlFormatError";
@@ -1159,6 +1160,38 @@ function explainFromContextMenu() {
   focusEditor();
 }
 
+const canParseOnly = computed(() => (effectiveDatabaseTypeForConnection(connectionStore.getConfig(props.connectionId || "")) ?? props.databaseType) === "sqlserver");
+let parseRequest = 0;
+watch([() => props.tabId, canParseOnly], () => ++parseRequest, { flush: "sync" });
+
+async function parseOnlyFromContextMenu() {
+  const currentView = view.value;
+  if (!currentView || !editorIsActive || !canParseOnly.value) return;
+  const { doc, selection } = currentView.state;
+  const request = ++parseRequest;
+  const isCurrent = () => request === parseRequest && view.value === currentView && currentView.state.doc === doc;
+  const result = await parseSqlServerEditor(currentEditorDocText(currentView), selection.ranges, isCurrent);
+  if (!result || !isCurrent()) return;
+  if (result.kind === "unverified") {
+    const reason = result.message || t("editor.parseNoDetail");
+    if (result.offset === undefined) {
+      toast(t("editor.parseUnverified", { reason }), 7000);
+    } else {
+      const offset = result.offset;
+      const line = doc.lineAt(offset);
+      const position = { line: line.number, column: Array.from(line.text.slice(0, offset - line.from)).length + 1 };
+      toast(t("editor.parseUnverifiedAt", { ...position, reason }), 7000, {
+        label: t("editor.locateError", position),
+        onClick: () => {
+          if (isCurrent()) focusErrorPosition(offset);
+        },
+      });
+    }
+  } else {
+    toast(t(result.kind === "empty" ? "editor.parseEmpty" : "editor.parseSuccess"), 4000);
+  }
+}
+
 // 右键导出与「执行」「预览变更」保持同一语句范围：选区优先，否则只导出右键处的单条语句。
 // 把整篇多语句文档交给导出后端会被判定为不可流式导出（#1894）。
 async function contextMenuExportSql(): Promise<string> {
@@ -1481,6 +1514,7 @@ const contextMenuActions: QueryEditorContextMenuActions = {
   executeScriptFromContextPosition,
   executeInNewResultTabFromContextMenu,
   explainFromContextMenu,
+  parseOnlyFromContextMenu,
   requestPreviewChanges,
   exportQueryFromContextMenu,
   toggleCommentFromContextMenu,
@@ -1527,7 +1561,10 @@ const contextMenuActions: QueryEditorContextMenuActions = {
 };
 function getContextMenuState(): QueryEditorContextMenuState {
   const target = selectStarExpansionTarget.value;
+  const { previewSqlcmd, tabId } = props;
+  const doc = view.value?.state.doc;
   return {
+    previewSqlcmd: previewSqlcmd && tabId && doc ? () => previewSqlcmd(tabId, doc.toString()) : undefined,
     readOnly: props.readOnly,
     hideExecutionControls: props.hideExecutionControls,
     databaseType: props.databaseType,
@@ -1540,6 +1577,7 @@ function getContextMenuState(): QueryEditorContextMenuState {
     shortcuts: settingsStore.editorSettings.shortcuts,
     expandSelectStar: target ? () => void expandSelectStar(target) : undefined,
     canExplain: props.canExplain ?? (canExecuteContextSql.value && !props.readOnly && !props.hideExecutionControls),
+    canParseOnly: canParseOnly.value,
     hasContent: (view.value?.state.doc.length ?? 0) > 0,
     canUndo: !props.readOnly && !!view.value && (codeMirrorRuntime.codeMirrorUndoDepth?.(view.value.state) ?? 0) > 0,
     canRedo: !props.readOnly && !!view.value && (codeMirrorRuntime.codeMirrorRedoDepth?.(view.value.state) ?? 0) > 0,
@@ -3269,6 +3307,7 @@ watch(
 );
 
 function pauseQueryEditorBackgroundWork() {
+  parseRequest++;
   finishBatchColumnSelectionDrag(false);
   cancelBatchColumnSelectionRefresh();
   documentState.flushBeforeDeactivation();

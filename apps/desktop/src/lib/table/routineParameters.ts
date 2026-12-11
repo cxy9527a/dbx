@@ -2,6 +2,7 @@ import * as api from "@/lib/backend/api";
 import { oraclePackageMemberEntries, type OraclePackageMemberEntry } from "@/lib/sql/oraclePackageMembers";
 import type { DatabaseType, QueryResult, RoutineParameterMetadata } from "@/types/database";
 import type { RoutineParameter, RoutineParameterMode } from "@/lib/table/routineExecutionSql";
+import { sqlServerFunctionDefaultOrdinals, sqlServerFunctionKindFromObjectType, sqlServerFunctionKindSql } from "@/lib/table/sqlServerFunctionKind";
 
 export interface LoadRoutineParametersOptions {
   connectionId: string;
@@ -9,6 +10,19 @@ export interface LoadRoutineParametersOptions {
   databaseType?: DatabaseType;
   schema?: string;
   routineName: string;
+  routineKind?: "procedure" | "function";
+}
+
+export async function loadSqlServerFunctionMetadata(options: LoadRoutineParametersOptions) {
+  const [signature, parameters] = await Promise.all([
+    api.executeQuery(options.connectionId, options.database, sqlServerFunctionKindSql(options.schema, options.routineName), options.schema, undefined, { maxRows: 1, pageSize: 1 }),
+    loadRoutineParameters({ ...options, databaseType: "sqlserver", routineKind: "function" }),
+  ]);
+  const row = signature.rows[0];
+  const functionKind = sqlServerFunctionKindFromObjectType(String(row?.[0] ?? ""));
+  if (!functionKind) throw new Error("SQL Server function metadata unavailable");
+  const defaults = sqlServerFunctionDefaultOrdinals(String(row?.[1] ?? ""));
+  return { functionKind, parameters: parameters.map((parameter) => ({ ...parameter, hasDefault: parameter.hasDefault || defaults.has(parameter.ordinal) })) };
 }
 
 export async function loadRoutineParameters(options: LoadRoutineParametersOptions): Promise<RoutineParameter[]> {
@@ -18,10 +32,9 @@ export async function loadRoutineParameters(options: LoadRoutineParametersOption
   }
   const sql = routineParametersQuery(options);
   if (!sql) return [];
-  const result = await api.executeQuery(options.connectionId, options.database, sql, options.schema, undefined, {
-    maxRows: 200,
-    pageSize: 200,
-  });
+  const maxRows = options.databaseType === "sqlserver" ? 2100 : 200;
+  const result = await api.executeQuery(options.connectionId, options.database, sql, options.schema, undefined, { maxRows, pageSize: maxRows });
+  if (options.databaseType === "sqlserver" && result.execution_error) throw new Error(String(result.rows[0]?.[0] ?? "SQL Server parameter metadata unavailable"));
   return routineParametersFromResult(result, options.databaseType);
 }
 
@@ -92,7 +105,7 @@ export function supportsRoutineParameterMetadata(databaseType?: DatabaseType): b
   );
 }
 
-export function routineParametersQuery(options: Pick<LoadRoutineParametersOptions, "database" | "databaseType" | "schema" | "routineName">): string | null {
+export function routineParametersQuery(options: Pick<LoadRoutineParametersOptions, "database" | "databaseType" | "schema" | "routineName" | "routineKind">): string | null {
   if (!supportsRoutineParameterMetadata(options.databaseType)) return null;
   const effectiveSchema = options.schema || (options.databaseType === "postgres" ? "public" : "") || (options.databaseType === "mysql" || options.databaseType === "doris" || options.databaseType === "starrocks" ? options.database : "");
   const schema = quoteSqlLiteral(effectiveSchema);
@@ -173,9 +186,10 @@ FROM sys.parameters p
 JOIN sys.objects o ON o.object_id = p.object_id
 JOIN sys.schemas s ON s.schema_id = o.schema_id
 JOIN sys.types t ON t.user_type_id = p.user_type_id
-WHERE o.type IN ('P', 'PC')
-  AND s.name = ${schema}
-  AND o.name = ${name}
+WHERE o.type IN ${options.routineKind === "function" ? "('FN', 'IF', 'TF', 'FS', 'FT')" : "('P', 'PC')"}
+  AND s.name = N${quoteSqlLiteral(options.schema || "dbo")}
+  AND o.name = N${name}
+  AND p.parameter_id > 0
 ORDER BY p.parameter_id;`.trim();
   }
   if (options.databaseType === "oracle" || options.databaseType === "dameng" || options.databaseType === "oceanbase-oracle") {

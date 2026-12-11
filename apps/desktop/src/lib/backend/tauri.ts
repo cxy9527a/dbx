@@ -1876,6 +1876,10 @@ export async function testConnectionWithInfo(config: ConnectionConfig): Promise<
   }
 }
 
+export async function changeExpiredPassword(config: ConnectionConfig, newPassword: string): Promise<void> {
+  return invokeBackend("change_expired_password", { config, newPassword });
+}
+
 // ---------------------------------------------------------------------------
 // Salesforce OAuth (browser redirect + device-code flows)
 // ---------------------------------------------------------------------------
@@ -2263,6 +2267,38 @@ export async function applySqlServerSecurity(connectionId: string, request: impo
   return invoke("apply_sqlserver_security", { connectionId, request });
 }
 
+export async function getSqlServerAgentOverview(connectionId: string): Promise<import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentOverview> {
+  return invoke("get_sqlserver_agent_overview", { connectionId });
+}
+
+export async function getSqlServerAgentCatalog(connectionId: string, kind: import("@/lib/sqlserver/sqlServerAgent").AgentCatalog): Promise<import("@/lib/sqlserver/sqlServerAgent").AgentCatalogResult> {
+  return invoke("get_sqlserver_agent_catalog", { connectionId, kind });
+}
+
+export async function getSqlServerAgentJob(connectionId: string, jobId: string): Promise<import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentJobDetail> {
+  return invoke("get_sqlserver_agent_job", { connectionId, jobId });
+}
+
+export async function getSqlServerLinkedServerDetails(connectionId: string, server: string): Promise<import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerDetails> {
+  return invoke("get_sqlserver_linked_server_details", { connectionId, server });
+}
+
+export async function testSqlServerLinkedServer(connectionId: string, server: string): Promise<import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerTest> {
+  return invoke("test_sqlserver_linked_server", { connectionId, server });
+}
+
+export async function applySqlServerAgent(connectionId: string, request: import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentRequest): Promise<import("@/lib/sqlserver/sqlServerAgent").SqlServerAgentOutcome> {
+  return invoke("apply_sqlserver_agent", { connectionId, request });
+}
+
+export async function applySqlServerLinkedServer(connectionId: string, request: import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerRequest): Promise<import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerOutcome> {
+  return invoke("apply_sqlserver_linked_server", { connectionId, request });
+}
+
+export async function previewSqlServerLinkedServerScript(request: import("@/lib/sqlserver/sqlServerLinkedServer").SqlServerLinkedServerRequest): Promise<string> {
+  return invoke("preview_sqlserver_linked_server_script", { request });
+}
+
 export async function executeQuery(
   connectionId: string,
   database: string,
@@ -2349,7 +2385,7 @@ export async function executeMulti(
     timeoutSecs?: number;
     useTransaction?: boolean;
     continueOnError?: boolean;
-    executionMode?: "simple";
+    executionMode?: "simple" | "sql_server_statistics";
     /** MySQL auto-commit tabs: keep a transaction the user opened explicitly
      *  (`BEGIN` / `START TRANSACTION`) open across executions until COMMIT /
      *  ROLLBACK instead of rolling it back when the batch ends. */
@@ -2428,7 +2464,7 @@ export async function executeMultiWithProgress(
     timeoutSecs?: number;
     useTransaction?: boolean;
     continueOnError?: boolean;
-    executionMode?: "simple";
+    executionMode?: "simple" | "sql_server_statistics";
     preserveExplicitTransaction?: boolean;
     /** Oracle SQL editor: fail a statement whose PL/SQL object stays INVALID. */
     reportCompilationErrors?: boolean;
@@ -2578,8 +2614,10 @@ export async function executeInManualTransaction(
   boundStatements?: BlobBoundStatement[],
   deferLobs?: boolean,
   reportCompilationErrors?: boolean,
+  sqlServerStatistics?: boolean,
 ): Promise<QueryResult[]> {
   return invokeBackend("execute_in_manual_transaction", {
+    ...(sqlServerStatistics ? { sqlServerStatistics } : {}),
     txnSessionId,
     sql,
     database,

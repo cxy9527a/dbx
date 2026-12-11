@@ -16,6 +16,14 @@ export interface AttachFile {
   originalPath: string;
 }
 export interface RestoreBackupSet {
+  sourcePath?: string;
+  lastValidRestoreTime?: string;
+  hasBulkLoggedData?: boolean;
+  recoveryModel?: string;
+  copyOnly?: boolean;
+  incompleteMetadata?: boolean;
+  snapshot?: boolean;
+  timeZone?: string | null;
   position: number;
   type: number;
   database: string;
@@ -23,15 +31,26 @@ export interface RestoreBackupSet {
   size: string;
   identity?: string;
   damaged?: boolean;
+  invalidLsnRange?: boolean;
   chain?: {
     familyGuid: string;
     firstFork: string;
     lastFork: string;
     firstLsn: string;
     lastLsn: string;
+    checkpointLsn?: string;
     baseGuid?: string;
     baseLsn?: string;
   };
+}
+
+export interface RestoreSelectionPlan {
+  sets: RestoreBackupSet[];
+  error: string;
+  stopAt?: string;
+  estimated: boolean;
+  /** Zero-based index in sets of the first LOG whose job finish only suggests it could reach STOPAT. */
+  firstPossibleStopIndex?: number;
 }
 interface RestoreDirectories {
   data: string;
@@ -417,6 +436,23 @@ export function readBackupMediaId(result: ResultRows): BackupMediaIdentity | und
   return setId && familyId ? { setId, familyId } : undefined;
 }
 
+export function readRestoreMediaLabel(result: ResultRows): (BackupMediaIdentity & { familyCount?: number; sequence?: number }) | undefined {
+  const [row] = result.rows;
+  const columns = result.columns.map((column) => column.toLowerCase());
+  if (!row || row.length !== columns.length || new Set(columns).size !== columns.length) return undefined;
+  if (columns.some((_, index) => row[index] === undefined)) return undefined;
+  const identity = readBackupMediaId(result);
+  if (!identity) return undefined;
+
+  const countColumn = columns.indexOf("familycount");
+  const sequenceColumn = columns.indexOf("familysequencenumber");
+  const familyCount = databaseId(row[countColumn]);
+  const sequence = databaseId(row[sequenceColumn]);
+  if ((countColumn >= 0 && familyCount === undefined) || (sequenceColumn >= 0 && sequence === undefined)) return undefined;
+  if (familyCount !== undefined && sequence !== undefined && sequence > familyCount) return undefined;
+  return { ...identity, familyCount, sequence };
+}
+
 export function readBackupContents(result: ResultRows) {
   if (!complete(result)) throw new Error("Incomplete SQL Server backup header");
   const keys = ["position", "backuptype", "databasename", "backupname", "backupfinishdate", "backupsetguid", "isdamaged"].map((key) => result.columns.findIndex((column) => column.toLowerCase() === key));
@@ -444,6 +480,39 @@ export function restoreFileListSql(path: string, position: number): string {
 export function restoreTargetSql(target: string): string {
   return `SELECT d.name, d.database_id, d.state, d.recovery_model_desc, d.is_in_standby, d.user_access
 FROM (SELECT 1 AS anchor) AS a LEFT JOIN sys.databases AS d ON d.name = ${literal(target)};`;
+}
+
+export const restoreTargetChangedMarker = "DBX_RESTORE_TARGET_CHANGED";
+
+export function guardRestoreTargetSql(target: string, expectedId: number | null | "createdInSession", statement: string): string {
+  const currentId = `DB_ID(${literal(target)})`;
+  let changed: string;
+  if (expectedId === "createdInSession") {
+    changed = `NOT EXISTS (SELECT 1 FROM #dbx_restore_target WHERE database_id = ${currentId})`;
+  } else if (expectedId === null) {
+    changed = `${currentId} IS NOT NULL`;
+  } else {
+    if (!Number.isInteger(expectedId) || expectedId <= 0 || expectedId > 2147483647) throw new Error("Invalid SQL Server database ID");
+    changed = `ISNULL(${currentId}, 0) <> ${expectedId}`;
+  }
+  return `IF ${changed}
+BEGIN
+  RAISERROR(N'${restoreTargetChangedMarker}', 16, 1);
+  RETURN;
+END;
+${statement}`;
+}
+
+export function skipRecoveredLogSql(target: string, expectedId: number | null, statement: string): string {
+  const id = expectedId === null ? "(SELECT database_id FROM #dbx_restore_target)" : backupPosition(expectedId);
+  return `IF EXISTS (SELECT 1 FROM sys.databases WHERE name = ${literal(target)} AND database_id = ${id} AND state = 0 AND is_in_standby = 0) RETURN;\n${statement}`;
+}
+
+export function rememberRestoreTargetSql(target: string, statement: string): string {
+  return `CREATE TABLE #dbx_restore_target (database_id int NOT NULL PRIMARY KEY);
+${statement}
+IF @@ERROR <> 0 RETURN;
+INSERT INTO #dbx_restore_target (database_id) VALUES (DB_ID(${literal(target)}));`;
 }
 
 export function backupTailLogSql(target: string, path: string, leaveRestoring: boolean, offline: boolean): string {
@@ -607,22 +676,129 @@ export async function planRestoreMoves(target: string, files: RestoreFile[], dir
   return moves;
 }
 
-export function isRestoreChainCompatible(sets: RestoreBackupSet[]): boolean {
-  const full = sets[0];
-  if (!full || full.type !== 1 || full.damaged) return false;
+export function restoreSetKey(set: Pick<RestoreBackupSet, "sourcePath" | "position">): string {
+  return JSON.stringify([comparableRestorePath(set.sourcePath ?? ""), set.position]);
+}
+
+function validRestoreLsnRange(type: number, firstLsn: string, lastLsn: string): boolean {
+  if (!/^\d{1,25}$/.test(firstLsn) || !/^\d{1,25}$/.test(lastLsn)) return false;
+  const first = BigInt(firstLsn);
+  const last = BigInt(lastLsn);
+  return first < last || (type === 5 && first === last);
+}
+
+function orderedRestoreChain(sets: readonly RestoreBackupSet[], timed = false): RestoreBackupSet[] | undefined {
+  const full = sets.find((set) => set.type === 1);
+  if (!full || sets.some((set) => !set.identity || set.damaged || set.snapshot || !Number.isSafeInteger(set.position) || set.position < 1)) return;
+  const sources = new Set(sets.map((set) => comparableRestorePath(set.sourcePath ?? "")));
+  if (sets.some((set) => set.sourcePath !== undefined && !isRestoreFilePath(set.sourcePath))) return;
+  if (new Set(sets.map(restoreSetKey)).size !== sets.length || new Set(sets.map((set) => set.identity)).size !== sets.length) return;
+  if (sets.some(({ type, chain, invalidLsnRange }) => invalidLsnRange || (chain && !validRestoreLsnRange(type, chain.firstLsn, chain.lastLsn)))) return;
+  const hasIncompleteTail = sets.some((set) => set.incompleteMetadata);
+  if (hasIncompleteTail) {
+    // The dialog checks each FILELIST and revalidates the header and target per step on these paths.
+    if (sources.size === 1 && !timed) return;
+    if (sets.some((set) => set.incompleteMetadata && (set.type !== 2 || set.damaged !== false))) return;
+  }
+  if (sources.size > 1 || hasIncompleteTail) {
+    if (sources.has("") || sets.some(({ identity }) => !identity?.startsWith("guid:") || !backupGuid(identity.slice(5)))) return;
+  }
+  if (sets.length === 1) return [full];
+  if (sets.some(({ chain }) => !chain?.familyGuid || !chain.firstFork || chain.lastFork !== chain.firstFork)) return;
+  const ordered = [...sets];
+  if (sources.size > 1) {
+    const rank = (type: number) => (type === 1 ? 0 : type === 5 ? 1 : 2);
+    ordered.sort((left, right) => {
+      const type = rank(left.type) - rank(right.type);
+      if (type) return type;
+      const a = BigInt(left.chain!.lastLsn);
+      const b = BigInt(right.chain!.lastLsn);
+      return a === b ? 0 : a < b ? -1 : 1;
+    });
+  }
+  if (ordered[0] !== full) return;
   let previous = full;
-  // shortcut: only same-branch chains are verified here; cross-fork restores need fork-point planning.
-  for (const set of sets.slice(1)) {
-    const { chain } = set;
-    const prior = previous.chain;
-    if (set.damaged || set.position <= previous.position || set.database !== full.database || !chain || !prior || chain.familyGuid !== prior.familyGuid || chain.firstFork !== prior.lastFork || chain.lastFork !== chain.firstFork) return false;
-    if (BigInt(chain.lastLsn) <= BigInt(prior.lastLsn)) return false;
+  for (const set of ordered.slice(1)) {
+    const chain = set.chain!;
+    const prior = previous.chain!;
+    if (previous.incompleteMetadata || set.database !== full.database || chain.familyGuid !== prior.familyGuid || chain.firstFork !== prior.lastFork) return;
+    if ((sources.size === 1 && set.position <= previous.position) || BigInt(chain.lastLsn) <= BigInt(prior.lastLsn)) return;
     if (set.type === 5) {
-      if (previous !== full || !chain.baseGuid || full.identity !== `guid:${chain.baseGuid}` || chain.baseLsn !== prior.firstLsn) return false;
-    } else if (set.type !== 2 || BigInt(chain.firstLsn) > BigInt(prior.lastLsn)) return false;
+      if (previous !== full || full.copyOnly || !chain.baseGuid || full.identity !== `guid:${chain.baseGuid}`) return;
+      // SMO's single-base samples use the full's checkpoint. Legacy headers may supply only FirstLSN.
+      if (chain.baseLsn !== (prior.checkpointLsn ?? prior.firstLsn)) return;
+    } else if (set.type !== 2 || BigInt(chain.firstLsn) > BigInt(prior.lastLsn)) return;
     previous = set;
   }
-  return true;
+  return ordered;
+}
+
+export function isRestoreChainCompatible(sets: readonly RestoreBackupSet[]): boolean {
+  return !!orderedRestoreChain(sets);
+}
+
+function restoreWallTime(value: string | undefined): string | undefined {
+  const parts = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(value ?? "");
+  if (!parts || !isBackupExpirationDate(parts[1]) || +parts[2] > 23 || +parts[3] > 59 || +(parts[4] ?? 0) > 59) return;
+  const fraction = (parts[5] ?? "").padEnd(3, "0");
+  // SQL Server datetime represents 1/300 s ticks, displayed as .000, .003, .007, ...
+  if (Math.round(Math.round(+fraction * 0.3) / 0.3) !== +fraction) return;
+  return `${parts[1]}T${parts[2]}:${parts[3]}:${parts[4] ?? "00"}${fraction === "000" ? "" : `.${fraction}`}`;
+}
+
+export function planRestoreSelection(sets: readonly RestoreBackupSet[], stopAt?: string): RestoreSelectionPlan {
+  const fail = (error: string) => ({ sets: [], error, estimated: false });
+  const ordered = orderedRestoreChain(sets, stopAt !== undefined);
+  if (!ordered) return fail("incompatibleRestoreChain");
+  if (stopAt === undefined) return { sets: ordered, error: "", estimated: false };
+  const time = restoreWallTime(stopAt);
+  if (!time) return fail("restoreTimeInvalid");
+  if (!ordered.some((set) => set.type === 2)) return fail("restoreTimeNeedsLog");
+
+  const zones = new Set<string>();
+  let missingZone = false;
+  let usedJobFinish = false;
+  let priorExact: string | undefined;
+  let firstCandidate: number | undefined;
+  for (const [i, set] of ordered.entries()) {
+    if (set.timeZone == null) missingZone = true;
+    else zones.add(set.timeZone);
+    if (zones.size > 1) return fail("restoreTimeUnconfirmed");
+    if (set.type !== 2) {
+      const finish = restoreWallTime(set.finish);
+      if (!finish) return fail("restoreTimeUnconfirmed");
+      if (finish >= time) return fail("restoreTimeBeforeData");
+      continue;
+    }
+    if (set.recoveryModel === "SIMPLE") return fail("restoreTimeUnconfirmed");
+    const exact = restoreWallTime(set.lastValidRestoreTime);
+    if (set.lastValidRestoreTime && !exact) return fail("restoreTimeUnconfirmed");
+    if (exact && priorExact && exact < priorExact) return fail("restoreTimeUnconfirmed");
+    if (exact) priorExact = exact;
+    else usedJobFinish = true;
+    const end = exact ?? restoreWallTime(set.finish);
+    if (!end) return fail("restoreTimeUnconfirmed");
+    if (exact && end <= time) {
+      firstCandidate = undefined;
+      continue;
+    }
+    if (exact || end >= time) firstCandidate ??= i;
+    // A job's finish time is an estimate and can be out of LSN order; only an exact boundary rules out an earlier candidate.
+    if (firstCandidate === undefined || (!exact && i < ordered.length - 1)) continue;
+    const prefix = ordered.slice(0, i + 1);
+    for (const candidate of prefix.slice(firstCandidate)) {
+      if (candidate.hasBulkLoggedData === true) return fail("restoreTimeBulk");
+      if (candidate.hasBulkLoggedData === undefined) return fail("restoreTimeUnconfirmed");
+    }
+    return {
+      sets: prefix,
+      stopAt: time,
+      error: "",
+      estimated: usedJobFinish || (missingZone && zones.size > 0) || prefix.some((backup) => backup.timeZone === null),
+      firstPossibleStopIndex: prefix[firstCandidate].lastValidRestoreTime ? undefined : firstCandidate,
+    };
+  }
+  return fail("restoreTimeNotCovered");
 }
 
 function restoreRecoveryClauses({ recovery, standbyFile, keepReplication, restrictedUser }: RestoreRecoveryOptions): string[] {
@@ -633,17 +809,19 @@ function restoreRecoveryClauses({ recovery, standbyFile, keepReplication, restri
   throw new Error("Invalid SQL Server recovery state or standby file");
 }
 
-export function restoreSequenceSql(target: string, path: string, sets: RestoreBackupSet[], moves: RestoreMove[], replace: boolean, recovery: RestoreRecoveryOptions = { recovery: "RECOVERY" }): string[] {
-  if (!moves.length || !isRestoreChainCompatible(sets)) throw new Error("Invalid SQL Server restore sequence");
+export function restoreSequenceSql(target: string, path: string, sets: readonly RestoreBackupSet[], moves: RestoreMove[], replace: boolean, recovery: RestoreRecoveryOptions = { recovery: "RECOVERY" }, stopAt?: string): string[] {
+  const plan = planRestoreSelection(sets, stopAt);
+  if (!moves.length || plan.error) throw new Error("Invalid SQL Server restore sequence");
   const [finalState, ...finalFlags] = restoreRecoveryClauses(recovery);
-  return sets.map(({ position, type }, index) => {
-    const last = index === sets.length - 1;
-    const options = [`FILE = ${backupPosition(position)}`, last ? finalState : "NORECOVERY", "STATS = 10"];
+  return plan.sets.map(({ position, type, sourcePath }, index) => {
+    const useFinalState = index === plan.sets.length - 1 || (recovery.recovery === "RECOVERY" && plan.firstPossibleStopIndex !== undefined && index >= plan.firstPossibleStopIndex);
+    const options = [`FILE = ${backupPosition(position)}`, useFinalState ? finalState : "NORECOVERY", "STATS = 10"];
+    if (plan.stopAt) options.push(`STOPAT = '${plan.stopAt}'`);
     // Explicit MOVE pins the approved paths even when they match the original backup paths.
     if (type !== 2) options.push(...moves.map(({ logicalName, physicalName }) => `MOVE ${literal(logicalName)} TO ${pathLiteral(physicalName)}`));
     if (replace && index === 0) options.push("REPLACE");
-    if (last) options.push(...finalFlags);
-    return `RESTORE ${type === 2 ? "LOG" : "DATABASE"} ${identifier(target)} FROM DISK = ${pathLiteral(path)} WITH ${options.join(", ")};`;
+    if (useFinalState) options.push(...finalFlags);
+    return `RESTORE ${type === 2 ? "LOG" : "DATABASE"} ${identifier(target)} FROM DISK = ${pathLiteral(sourcePath ?? path)} WITH ${options.join(", ")};`;
   });
 }
 
@@ -664,12 +842,25 @@ function backupInteger(value: unknown): string | undefined {
   return typeof text === "string" && /^\d{1,25}$/.test(text) ? BigInt(text).toString() : undefined;
 }
 
-export function readRestoreHeader(result: ResultRows): RestoreBackupSet[] | undefined {
-  if (!complete(result) || !result.rows.length) return undefined;
+function restoreTimeZone(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const zone = value.trim();
+    if (!/^[+-]?\d+$/.test(zone)) return zone || undefined;
+    value = Number(zone);
+  }
+  // Numeric backup offsets are in quarter hours, from -48 to +48. 127 means unknown.
+  return typeof value === "number" && Number.isInteger(value) && value >= -48 && value <= 48 ? String(value) : undefined;
+}
+
+export function readRestoreHeader(result: ResultRows, sourcePath?: string): RestoreBackupSet[] | undefined {
+  if (!complete(result) || !result.rows.length || (sourcePath !== undefined && !isRestoreFilePath(sourcePath))) return undefined;
   const columns = result.columns.map((column) => column.toLowerCase());
+  if (new Set(columns).size !== columns.length || result.rows.some((row) => row.length !== columns.length)) return undefined;
   const column = (name: string) => columns.indexOf(name);
+  const [lastTimeColumn, modelColumn, bulkColumn, copyColumn, incompleteColumn, snapshotColumn, flagsColumn, zoneColumn] = ["lastvalidrestoretime", "recoverymodel", "hasbulkloggeddata", "iscopyonly", "hasincompletemetadata", "issnapshot", "flags", "timezone"].map(column);
   const [positionColumn, typeColumn, databaseColumn, finishColumn, sizeColumn, guidColumn] = ["position", "backuptype", "databasename", "backupfinishdate", "backupsize", "backupsetguid"].map(column);
-  const [firstLsnColumn, lastLsnColumn, familyColumn, firstForkColumn, lastForkColumn, baseLsnColumn, baseGuidColumn, damagedColumn] = ["firstlsn", "lastlsn", "familyguid", "firstrecoveryforkid", "recoveryforkid", "differentialbaselsn", "differentialbaseguid", "isdamaged"].map(column);
+  const [firstLsnColumn, lastLsnColumn, checkpointColumn, baseLsnColumn, baseGuidColumn] = ["firstlsn", "lastlsn", "checkpointlsn", "differentialbaselsn", "differentialbaseguid"].map(column);
+  const [familyColumn, firstForkColumn, lastForkColumn, damagedColumn] = ["familyguid", "firstrecoveryforkid", "recoveryforkid", "isdamaged"].map(column);
   const sets = new Map<number, RestoreBackupSet>();
   for (const row of result.rows) {
     const position = databaseId(row[positionColumn]);
@@ -688,11 +879,72 @@ export function readRestoreHeader(result: ResultRows): RestoreBackupSet[] | unde
     const familyGuid = backupGuid(row[familyColumn]);
     const firstFork = backupGuid(row[firstForkColumn]);
     const lastFork = backupGuid(row[lastForkColumn]);
-    const damaged = bit(row[damagedColumn]);
-    const chain = firstLsn && lastLsn && BigInt(firstLsn) < BigInt(lastLsn) && familyGuid && firstFork && lastFork ? { familyGuid, firstFork, lastFork, firstLsn, lastLsn, baseGuid: backupGuid(row[baseGuidColumn]), baseLsn: backupInteger(row[baseLsnColumn]) } : undefined;
-    sets.set(position, { position, type, database, finish, size, identity, damaged, chain });
+    const flags = backupInteger(row[flagsColumn]);
+    const flag = (index: number, mask: number) => {
+      const explicit = bit(row[index]);
+      if (explicit === true || flags === undefined) return explicit;
+      return (BigInt(flags) & BigInt(mask)) !== 0n;
+    };
+    // A contradictory range must not fall through to the legacy single-FULL path with no chain metadata.
+    const invalidLsnRange = (row[firstLsnColumn] != null && !firstLsn) || (row[lastLsnColumn] != null && !lastLsn) || (!!firstLsn && !!lastLsn && !validRestoreLsnRange(type, firstLsn, lastLsn));
+    const chain =
+      !invalidLsnRange && firstLsn && lastLsn && familyGuid && firstFork && lastFork
+        ? {
+            familyGuid,
+            firstFork,
+            lastFork,
+            firstLsn,
+            lastLsn,
+            checkpointLsn: backupInteger(row[checkpointColumn]),
+            baseGuid: backupGuid(row[baseGuidColumn]),
+            baseLsn: backupInteger(row[baseLsnColumn]),
+          }
+        : undefined;
+    const text = (index: number) => (typeof row[index] === "string" ? row[index].trim() || undefined : undefined);
+    const zone = row[zoneColumn];
+    // SQL Server 2025 can report inconsistent numeric offsets in full and differential headers from the same server.
+    const needsHistory = (type === 1 || type === 5) && (typeof zone === "number" || (typeof zone === "string" && /^[+-]?\d+$/.test(zone.trim())));
+    sets.set(position, {
+      position,
+      type,
+      database,
+      finish,
+      size,
+      identity,
+      chain,
+      sourcePath,
+      invalidLsnRange,
+      damaged: flag(damagedColumn, 32),
+      snapshot: flag(snapshotColumn, 2),
+      incompleteMetadata: flag(incompleteColumn, 128),
+      hasBulkLoggedData: flag(bulkColumn, 1),
+      copyOnly: flag(copyColumn, 1024),
+      recoveryModel: text(modelColumn)?.toUpperCase(),
+      lastValidRestoreTime: text(lastTimeColumn),
+      timeZone: needsHistory ? null : restoreTimeZone(zone),
+    });
   }
   return [...sets.values()].sort((a, b) => a.position - b.position);
+}
+
+export async function readRestoreDeviceHeader(result: ResultRows, path: string, query: (sql: string) => Promise<ResultRows>) {
+  const sets = readRestoreHeader(result, path);
+  if (!sets) return;
+  const ids = sets.flatMap(({ timeZone, identity }) => (timeZone === null && identity?.startsWith("guid:") ? [identity.slice(5)] : []));
+  if (!ids.length) return sets;
+  const history = await query(`SELECT CONVERT(char(36), backup_set_uuid) AS backup_set_uuid, time_zone FROM msdb.dbo.backupset WHERE backup_set_uuid IN (${ids.map(literal).join(", ")});`).catch(() => undefined);
+  if (!history || !complete(history) || history.columns.join(",").toLowerCase() !== "backup_set_uuid,time_zone") return sets;
+  const offsets = new Map<string, string | null>();
+  for (const [rawGuid, rawOffset] of history.rows) {
+    const guid = backupGuid(rawGuid);
+    if (!guid) continue;
+    const offset = restoreTimeZone(rawOffset);
+    offsets.set(guid, !offsets.has(guid) && offset !== undefined && /^-?\d+$/.test(offset) ? offset : null);
+  }
+  for (const set of sets) {
+    if (set.timeZone === null && set.identity?.startsWith("guid:")) set.timeZone = offsets.get(set.identity.slice(5)) ?? null;
+  }
+  return sets;
 }
 
 export function readRestoreFiles(result: ResultRows): RestoreFile[] | undefined {
