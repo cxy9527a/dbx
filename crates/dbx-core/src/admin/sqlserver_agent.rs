@@ -738,7 +738,13 @@ async fn apply_batch(
         .workload_session_pool_cleanup_guard(connection_id, Some("master"), &session_id)
         .await
         .ok_or("Could not reserve a dedicated SQL Server session.")?;
-    let key = state.get_or_create_sqlserver_security_pool(connection_id, &session_id, false).await?;
+    let key = state
+        .get_or_create_sqlserver_security_pool(
+            connection_id,
+            &session_id,
+            db::sqlserver::SqlServerSession::Configured(None),
+        )
+        .await?;
     let result = async {
         let client = match state.pool_handle(&key).await {
             Some(PoolKind::SqlServer(client)) => client,

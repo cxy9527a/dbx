@@ -9,6 +9,7 @@ use crate::connection::{
     PoolKind,
 };
 pub use crate::db::sqlserver::SqlServerSecurityOutcome;
+use crate::db::sqlserver::SqlServerSession;
 use crate::models::connection::DatabaseType;
 use crate::transfer::{quote_identifier, quote_string_literal};
 
@@ -159,7 +160,9 @@ async fn apply_security_batch(
         .workload_session_pool_cleanup_guard(connection_id, database, &session_id)
         .await
         .ok_or("Could not reserve a dedicated SQL Server security session.")?;
-    let key = match state.get_or_create_sqlserver_security_pool(connection_id, &session_id, sets_password).await {
+    let session =
+        if sets_password { SqlServerSession::DirectLoginPasswordChange } else { SqlServerSession::Configured(None) };
+    let key = match state.get_or_create_sqlserver_security_pool(connection_id, &session_id, session).await {
         Ok(key) => key,
         Err(error) => return Ok(SqlServerSecurityOutcome::connection_failed(&error, sets_password)),
     };

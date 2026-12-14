@@ -12,7 +12,7 @@ use crate::connection::{
     PoolKind,
 };
 use crate::db;
-use crate::db::sqlserver::{SqlServerLinkedWriteResult, SqlServerSecurityOutcome};
+use crate::db::sqlserver::{SqlServerLinkedWriteResult, SqlServerSecurityOutcome, SqlServerSession};
 use crate::models::connection::DatabaseType;
 use crate::query::{agent_execute_query_params, QueryExecutionOptions};
 use crate::schema::agent_metadata_timeout;
@@ -391,7 +391,8 @@ async fn apply_batch(
         .workload_session_pool_cleanup_guard(connection_id, Some("master"), &session_id)
         .await
         .ok_or("Could not reserve a dedicated SQL Server session.")?;
-    let key = match state.get_or_create_sqlserver_security_pool(connection_id, &session_id, carries_secret).await {
+    let session = if carries_secret { SqlServerSession::PasswordChange } else { SqlServerSession::Configured(None) };
+    let key = match state.get_or_create_sqlserver_security_pool(connection_id, &session_id, session).await {
         Ok(key) => key,
         Err(error) => {
             return Ok(map_connection_failure(SqlServerSecurityOutcome::connection_failed(&error, carries_secret)))

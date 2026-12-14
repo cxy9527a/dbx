@@ -51,7 +51,7 @@ pub struct SqlServerClient {
     inner: SqlServerTdsClient,
     pub(crate) socket: std::net::TcpStream,
     query_transport: SqlServerQueryTransport,
-    verified_encrypted_transport: bool,
+    allows_credential_writes: bool,
     server_major_version: Option<u32>,
     /// Set when a result stream was abandoned mid-flight because the caller's
     /// row limit was reached. The connection still has unread TDS tokens on
@@ -60,12 +60,12 @@ pub struct SqlServerClient {
 }
 
 impl SqlServerClient {
-    fn new(inner: SqlServerTdsClient, socket: std::net::TcpStream, verified_encrypted_transport: bool) -> Self {
+    fn new(inner: SqlServerTdsClient, socket: std::net::TcpStream, allows_credential_writes: bool) -> Self {
         Self {
             inner,
             socket,
             query_transport: SqlServerQueryTransport::Unknown,
-            verified_encrypted_transport,
+            allows_credential_writes,
             server_major_version: None,
             abandoned_after_row_limit: false,
         }
@@ -128,7 +128,7 @@ impl SqlServerClient {
     /// Execute a generated security batch exactly once. This caller must discard the session.
     pub async fn execute_security_batch(&mut self, sql: &str, sets_password: bool) -> SqlServerSecurityOutcome {
         use SqlServerSecurityOutcome::{Applied, EncryptionRequired, ServerError, Unknown};
-        if sets_password && !self.verified_encrypted_transport {
+        if sets_password && !self.allows_credential_writes {
             return EncryptionRequired;
         }
         async {
@@ -498,34 +498,26 @@ async fn connect_with_port_explicit_raw(
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
     let auth_mode = sqlserver_authentication_mode(url_params)?;
-
-    let tls_policy = session.tls_policy(auth_mode, url_params)?;
-    let authentication = auth_mode.auth_method(user, pass, timeout).await?;
-
     let host = sqlserver_host_with_url_instance(host, port, port_explicit, url_params)?;
     let host = host.as_ref();
+    let tls_policy = session.tls_policy(auth_mode, host, url_params)?;
+    let authentication = auth_mode.auth_method(user, pass, timeout).await?;
+
     match tls_policy {
-        SqlServerTlsPolicy::RequiredVerified(verification) => {
-            // Verified TLS connections (including Windows authentication by default) must never
-            // fall back to an unverified or unencrypted transport.
-            let encryption = tiberius::EncryptionLevel::Required;
+        SqlServerTlsPolicy::RequiredVerified(_)
+        | SqlServerTlsPolicy::RequiredTrustServerCertificate
+        | SqlServerTlsPolicy::RequiredTrustLocalServerCertificate => {
             return try_connect(
                 host,
                 port,
                 port_explicit,
                 &authentication,
                 database,
-                encryption,
-                Some(&verification),
+                tiberius::EncryptionLevel::Required,
+                &tls_policy,
                 timeout,
             )
             .await;
-        }
-        SqlServerTlsPolicy::RequiredTrustServerCertificate => {
-            // Explicit self-signed certificate opt-in for Windows authentication still requires
-            // TLS and must never fall back to Off or NotSupported.
-            let encryption = tiberius::EncryptionLevel::Required;
-            return try_connect(host, port, port_explicit, &authentication, database, encryption, None, timeout).await;
         }
         SqlServerTlsPolicy::LegacyCompatible => {}
     }
@@ -537,7 +529,7 @@ async fn connect_with_port_explicit_raw(
     }
 
     let encryption = tiberius::EncryptionLevel::Required;
-    match try_connect(host, port, port_explicit, &authentication, database, encryption, None, timeout).await {
+    match try_connect(host, port, port_explicit, &authentication, database, encryption, &tls_policy, timeout).await {
         Ok(client) => Ok(client),
         Err(encrypted_error) => {
             try_connect_legacy_sqlserver_encryption(host, port, port_explicit, &authentication, database, timeout)
@@ -607,20 +599,39 @@ pub async fn connect_with_port_explicit_and_init_script(
 pub enum SqlServerSession<'a> {
     Configured(Option<&'a str>),
     PasswordChange,
+    /// Use only after confirming that the route connects directly to the configured endpoint.
+    DirectLoginPasswordChange,
 }
 
 impl SqlServerSession<'_> {
     fn tls_policy(
         self,
         auth_mode: SqlServerAuthenticationMode,
+        host: &str,
         url_params: Option<&str>,
     ) -> Result<SqlServerTlsPolicy, String> {
-        match self {
-            Self::Configured(_) => sqlserver_tls_policy(auth_mode, url_params),
-            Self::PasswordChange => {
-                parse_sqlserver_certificate_verification_options(url_params).map(SqlServerTlsPolicy::RequiredVerified)
+        use dbx_driver_support::dns_cache::parse_ip_literal;
+        use dbx_types::models::connection::{normalize_sqlserver_host_port, sqlserver_url_param};
+
+        if matches!(self, Self::Configured(_)) {
+            return sqlserver_tls_policy(auth_mode, url_params);
+        }
+        let verification = parse_sqlserver_certificate_verification_options(url_params)?;
+        if matches!(self, Self::DirectLoginPasswordChange)
+            && !matches!(auth_mode, SqlServerAuthenticationMode::Entra(_))
+            && verification.ca_file.is_none()
+            && verification.host_name.is_none()
+        {
+            let (host, _) = normalize_sqlserver_host_port(host);
+            let host = sqlserver_endpoint(&host).host;
+            if (host.eq_ignore_ascii_case("localhost") || parse_ip_literal(host).is_some_and(|ip| ip.is_loopback()))
+                && sqlserver_url_param(url_params, "trustServerCertificate")?
+                    .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
+            {
+                return Ok(SqlServerTlsPolicy::RequiredTrustLocalServerCertificate);
             }
         }
+        Ok(SqlServerTlsPolicy::RequiredVerified(verification))
     }
 }
 
@@ -740,7 +751,18 @@ async fn try_connect_legacy_sqlserver_encryption(
 ) -> Result<SqlServerClient, Vec<(&'static str, String)>> {
     let mut errors = Vec::new();
     for (label, encryption) in SQLSERVER_LEGACY_ENCRYPTION_FALLBACKS {
-        match try_connect(host, port, port_explicit, authentication, database, encryption, None, timeout).await {
+        match try_connect(
+            host,
+            port,
+            port_explicit,
+            authentication,
+            database,
+            encryption,
+            &SqlServerTlsPolicy::LegacyCompatible,
+            timeout,
+        )
+        .await
+        {
             Ok(client) => return Ok(client),
             Err(error) => errors.push((label, error)),
         }
@@ -906,12 +928,14 @@ fn is_sqlserver_tls_handshake_error(error: &str) -> bool {
 }
 
 const NAMED_INSTANCE_CERT_HOST_ERROR: &str = "hostNameInCertificate cannot be used with a named instance resolved through SQL Server Browser; set the instance port explicitly";
+const SQLSERVER_LOCAL_CERT_ROUTING_ERROR: &str =
+    "SQL Server certificate trust cannot follow a routing redirect from a loopback connection";
 
 impl SqlServerSecurityOutcome {
     pub fn connection_failed(error: &str, sets_password: bool) -> Self {
         let lower = error.to_ascii_lowercase();
-        let reason = if error == NAMED_INSTANCE_CERT_HOST_ERROR {
-            NAMED_INSTANCE_CERT_HOST_ERROR.to_owned()
+        let reason = if matches!(error, NAMED_INSTANCE_CERT_HOST_ERROR | SQLSERVER_LOCAL_CERT_ROUTING_ERROR) {
+            error.to_owned()
         } else if let Some(code) = sqlserver_error_number(error) {
             format!("SQL Server rejected the connection to master (error {code}).")
         } else if lower.contains("timed out") {
@@ -957,6 +981,7 @@ enum SqlServerTlsPolicy {
     /// Require TLS (`EncryptionLevel::Required`) with explicit opt-in (`trustServerCertificate=true`)
     /// to accept a self-signed certificate. Never falls back to `Off` or `NotSupported`.
     RequiredTrustServerCertificate,
+    RequiredTrustLocalServerCertificate,
 }
 
 fn parse_sqlserver_certificate_verification_options(
@@ -1038,9 +1063,10 @@ async fn try_connect(
     authentication: &AuthMethod,
     database: Option<&str>,
     encryption: tiberius::EncryptionLevel,
-    verification: Option<&SqlServerCertificateVerification>,
+    tls_policy: &SqlServerTlsPolicy,
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
+    let trust_local = matches!(tls_policy, SqlServerTlsPolicy::RequiredTrustLocalServerCertificate);
     let deadline = tokio::time::Instant::now() + timeout;
     let (mut current_host, parsed_port) = dbx_types::models::connection::normalize_sqlserver_host_port(host);
     let mut current_port = parsed_port.unwrap_or(port);
@@ -1065,8 +1091,8 @@ async fn try_connect(
         // The TCP address is taken before `hostNameInCertificate` replaces the host used for the TLS check.
         let tcp_host = if endpoint.host.is_empty() { "localhost".to_string() } else { endpoint.host.to_string() };
         let tcp_port = current_port;
-        match verification {
-            Some(verification) => {
+        match tls_policy {
+            SqlServerTlsPolicy::RequiredVerified(verification) => {
                 if let Some(ca_file) = &verification.ca_file {
                     config.trust_cert_ca(ca_file);
                 }
@@ -1078,7 +1104,7 @@ async fn try_connect(
                     config.host(host_name);
                 }
             }
-            None => config.trust_cert(),
+            _ => config.trust_cert(),
         }
         config.encryption(encryption);
 
@@ -1116,6 +1142,13 @@ async fn try_connect(
                 },
             )?
         };
+        if trust_local {
+            // A hosts-file override must not extend trust for localhost to a different machine.
+            let peer = tcp.peer_addr().map_err(|error| format!("Could not check the SQL Server address: {error}"))?;
+            if !peer.ip().is_loopback() {
+                return Err("SQL Server certificate trust requires a loopback connection.".into());
+            }
+        }
         let _ = tcp.set_nodelay(true);
         // A cancelled statistics request must be able to shut down this exact socket before releasing its lock.
         let socket = tcp.into_std().map_err(|e| e.to_string())?;
@@ -1130,6 +1163,9 @@ async fn try_connect(
         {
             Ok(Ok(client)) => client,
             Ok(Err(tiberius::error::Error::Routing { host: routed_host, port: routed_port })) => {
+                if trust_local {
+                    return Err(SQLSERVER_LOCAL_CERT_ROUTING_ERROR.into());
+                }
                 redirects += 1;
                 if redirects > SQLSERVER_MAX_ROUTING_REDIRECTS {
                     return Err(format!(
@@ -1157,7 +1193,8 @@ async fn try_connect(
         return Ok(SqlServerClient::new(
             client,
             socket,
-            encryption == tiberius::EncryptionLevel::Required && verification.is_some(),
+            encryption == tiberius::EncryptionLevel::Required
+                && (matches!(tls_policy, SqlServerTlsPolicy::RequiredVerified(_)) || trust_local),
         ));
     }
 }
@@ -6067,12 +6104,19 @@ mod tests {
 
         let defaults = Some("Encrypt=False;TrustServerCertificate=True");
         assert_eq!(
-            SqlServerSession::Configured(None).tls_policy(Auth::SqlServer, defaults),
+            SqlServerSession::Configured(None).tls_policy(Auth::SqlServer, "127.0.0.1", defaults),
             Ok(SqlServerTlsPolicy::LegacyCompatible)
         );
-        for params in [None, defaults] {
+        let direct = SqlServerSession::DirectLoginPasswordChange;
+        for (session, auth, host, params) in [
+            (SqlServerSession::PasswordChange, Auth::SqlServer, "127.0.0.1", defaults),
+            (direct, Auth::SqlServer, "db.example.test", defaults),
+            (direct, Auth::SqlServer, "::1", None),
+            (direct, Auth::SqlServer, "localhost", Some("TrustServerCertificate=True;trustServerCertificate=false")),
+            (direct, Auth::Entra(crate::entra::EntraAuth::Default), "localhost", defaults),
+        ] {
             assert_eq!(
-                SqlServerSession::PasswordChange.tls_policy(Auth::SqlServer, params),
+                session.tls_policy(auth, host, params),
                 Ok(SqlServerTlsPolicy::RequiredVerified(SqlServerCertificateVerification {
                     ca_file: None,
                     host_name: None
@@ -6084,16 +6128,27 @@ mod tests {
         );
         for auth in [Auth::Windows, Auth::SqlServer] {
             assert_eq!(
-                SqlServerSession::PasswordChange.tls_policy(auth, params),
+                direct.tls_policy(auth, "127.0.0.1", params),
                 Ok(SqlServerTlsPolicy::RequiredVerified(SqlServerCertificateVerification {
                     ca_file: Some(r"C:\certs\ca;1.pem".into()),
                     host_name: Some("db.example.test".into())
                 }))
             );
         }
-        assert!(SqlServerSession::PasswordChange
-            .tls_policy(Auth::SqlServer, Some("hostNameInCertificate=bad/host"))
-            .is_err());
+        assert!(direct.tls_policy(Auth::SqlServer, "localhost", Some("hostNameInCertificate=bad/host")).is_err());
+    }
+
+    #[test]
+    fn login_password_changes_can_trust_a_loopback_server_certificate() {
+        use super::{SqlServerAuthenticationMode as Auth, SqlServerSession, SqlServerTlsPolicy};
+
+        let params = Some("Encrypt=False;TrustServerCertificate=True");
+        for host in ["127.0.0.1", r"tcp:localhost\SQLEXPRESS,1433", "[::1]:1433"] {
+            assert_eq!(
+                SqlServerSession::DirectLoginPasswordChange.tls_policy(Auth::SqlServer, host, params),
+                Ok(SqlServerTlsPolicy::RequiredTrustLocalServerCertificate)
+            );
+        }
     }
 
     #[test]
@@ -6108,6 +6163,7 @@ mod tests {
         }
         for (error, expected) in [
             (super::NAMED_INSTANCE_CERT_HOST_ERROR, "instance port"),
+            (super::SQLSERVER_LOCAL_CERT_ROUTING_ERROR, "routing redirect"),
             ("Login failed for test (code: 18456, state: 1)", "18456"),
             ("SQL Server handshake timed out (5s)", "timed out"),
         ] {
@@ -6139,9 +6195,9 @@ mod tests {
         let connect = connect.split("const SQLSERVER_LEGACY_TLS_HINT").next().unwrap();
         let guarded = connect.split("match tls_policy {").nth(1).unwrap();
         let guarded = guarded.split("if sqlserver_native_encryption_disabled").next().unwrap();
-        assert!(guarded.contains("SqlServerTlsPolicy::RequiredVerified(verification)"));
-        assert!(guarded.contains("Some(&verification)"));
-        assert!(guarded.contains("SqlServerTlsPolicy::RequiredTrustServerCertificate"));
+        assert!(guarded.contains("SqlServerTlsPolicy::RequiredVerified(_)"));
+        assert!(guarded.contains("tiberius::EncryptionLevel::Required"));
+        assert!(guarded.contains("SqlServerTlsPolicy::RequiredTrustLocalServerCertificate"));
         assert!(!guarded.contains("try_connect_legacy_sqlserver_encryption"));
 
         let try_connect = source.split("\nasync fn try_connect(").nth(1).unwrap();
@@ -6635,7 +6691,7 @@ mod tests {
             &AuthMethod::sql_server("sa", "password"),
             None,
             tiberius::EncryptionLevel::NotSupported,
-            None,
+            &super::SqlServerTlsPolicy::LegacyCompatible,
             Duration::from_secs(3),
         )
         .await;
@@ -6667,11 +6723,11 @@ mod tests {
             "",
             Some("master"),
             Some("Encrypt=False;TrustServerCertificate=True"),
-            super::SqlServerSession::PasswordChange,
+            super::SqlServerSession::DirectLoginPasswordChange,
             Duration::from_secs(3),
         )
         .await;
-        let error = result.err().expect("unverified password session must fail");
+        let error = result.err().expect("a password session without TLS must fail");
         assert!(
             matches!(
                 super::SqlServerSecurityOutcome::connection_failed(&error, true),
@@ -6800,7 +6856,7 @@ mod tests {
             &AuthMethod::sql_server("sa", "password"),
             None,
             tiberius::EncryptionLevel::NotSupported,
-            None,
+            &super::SqlServerTlsPolicy::LegacyCompatible,
             Duration::from_secs(3),
         )
         .await;
@@ -6842,7 +6898,7 @@ mod tests {
             &AuthMethod::sql_server("sa", "password"),
             None,
             tiberius::EncryptionLevel::NotSupported,
-            None,
+            &super::SqlServerTlsPolicy::LegacyCompatible,
             Duration::from_secs(3),
         )
         .await;

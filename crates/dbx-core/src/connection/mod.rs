@@ -2737,12 +2737,21 @@ impl AppState {
         session: db::sqlserver::SqlServerSession<'_>,
         connect_timeout: Duration,
     ) -> Result<PoolKind, String> {
+        use db::sqlserver::SqlServerSession;
+
         let client = self
             .http_tunnels
-            .with_connection_errors(host, port, |port| {
+            .with_connection_errors(host, port, |connect_port| {
+                let session = match session {
+                    // The error-reporting listener may redirect a local port through an HTTP tunnel.
+                    SqlServerSession::DirectLoginPasswordChange if connect_port != port => {
+                        SqlServerSession::PasswordChange
+                    }
+                    session => session,
+                };
                 db::sqlserver::connect_for_session(
                     host,
-                    port,
+                    connect_port,
                     config.sqlserver_port_explicit() || config.has_effective_transport_layers(),
                     &config.username,
                     &config.password,
@@ -3863,7 +3872,7 @@ impl AppState {
         &self,
         connection_id: &str,
         client_session_id: &str,
-        sets_password: bool,
+        session: db::sqlserver::SqlServerSession<'_>,
     ) -> Result<String, String> {
         self.get_or_create_pool_for_session_inner_with_receipt(
             connection_id,
@@ -3872,11 +3881,7 @@ impl AppState {
             Some(client_session_id),
             AgentSessionRole::Workload,
             None,
-            Some(if sets_password {
-                db::sqlserver::SqlServerSession::PasswordChange
-            } else {
-                db::sqlserver::SqlServerSession::Configured(None)
-            }),
+            Some(session),
         )
         .await
         .map(|receipt| receipt.pool_key)
@@ -4207,9 +4212,22 @@ impl AppState {
                 db::clickhouse_driver::test_connection(&client, connect_timeout).await?;
                 PoolKind::ClickHouse(client)
             }
-            DatabaseType::SqlServer => match sqlserver_security_session {
-                Some(session) => self.connect_native_sqlserver_pool(&db_config, &host, port, session, connect_timeout).await?,
-                None => self.connect_sqlserver_pool(&db_config, &host, port, connect_timeout).await?,
+            DatabaseType::SqlServer => {
+                use db::sqlserver::SqlServerSession;
+                match sqlserver_security_session {
+                    Some(session) => {
+                        let session = match session {
+                            SqlServerSession::DirectLoginPasswordChange
+                                if !matches!(&transport_stamp.plan.route, ConnectionTransportRoute::Direct { .. }) =>
+                            {
+                                SqlServerSession::PasswordChange
+                            }
+                            session => session,
+                        };
+                        self.connect_native_sqlserver_pool(&db_config, &host, port, session, connect_timeout).await?
+                    }
+                    None => self.connect_sqlserver_pool(&db_config, &host, port, connect_timeout).await?,
+                }
             },
             DatabaseType::Elasticsearch => {
                 let mut client = db::elasticsearch_driver::EsClient::from_config(

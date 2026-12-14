@@ -152,6 +152,61 @@ async fn live_sqlserver_windows_authentication_uses_current_identity() {
 
 #[cfg(windows)]
 #[tokio::test]
+#[ignore = "requires local SQL Server and a Windows account allowed to manage logins"]
+async fn live_sqlserver_login_password_session_trusts_local_certificate_over_tls() {
+    use native::{SqlServerSecurityOutcome, SqlServerSession};
+
+    let endpoint = Endpoint::from_env();
+    assert!(
+        endpoint.host.eq_ignore_ascii_case("localhost")
+            || dbx_driver_support::dns_cache::parse_ip_literal(&endpoint.host).is_some_and(|ip| ip.is_loopback()),
+        "the password-write fixture requires a loopback SQL Server host"
+    );
+    let mut client = native::connect_for_session(
+        &endpoint.host,
+        endpoint.port,
+        endpoint.port_explicit,
+        "",
+        "",
+        Some("master"),
+        Some("sqlserverAuth=windows;TrustServerCertificate=True"),
+        SqlServerSession::DirectLoginPasswordChange,
+        Duration::from_secs(15),
+    )
+    .await
+    .expect("connect to the local SQL Server using its certificate over TLS");
+
+    assert!(connection_encrypted(&mut client).await);
+    let login = format!("dbx_tls_fixture_{}", uuid::Uuid::new_v4().simple());
+    let first_password = uuid::Uuid::new_v4().simple();
+    let updated_password = uuid::Uuid::new_v4().simple();
+    let batch = format!(
+        "SET XACT_ABORT ON;
+         BEGIN TRY
+             BEGIN TRANSACTION;
+             CREATE LOGIN [{login}] WITH PASSWORD = N'Test!{first_password}';
+             ALTER LOGIN [{login}] WITH PASSWORD = N'Test!{updated_password}';
+             ROLLBACK TRANSACTION;
+             SELECT 0 AS dbx_security_result;
+         END TRY
+         BEGIN CATCH
+             IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+             SELECT ERROR_NUMBER() AS dbx_security_result;
+         END CATCH;"
+    );
+    match client.execute_security_batch(&batch, true).await {
+        SqlServerSecurityOutcome::Applied => (),
+        SqlServerSecurityOutcome::ServerError { code } => panic!("test login statements failed with error {code}"),
+        _ => panic!("the test login statements did not complete"),
+    }
+    let result = native::execute_query(&mut client, &format!("SELECT SUSER_ID(N'{login}')"))
+        .await
+        .expect("look up the rolled-back test login");
+    assert!(result.rows[0][0].is_null());
+}
+
+#[cfg(windows)]
+#[tokio::test]
 #[ignore = "requires a SQL Server presenting an untrusted or self-signed certificate"]
 async fn live_sqlserver_windows_authentication_rejects_untrusted_certificate() {
     let endpoint = Endpoint::from_env();
