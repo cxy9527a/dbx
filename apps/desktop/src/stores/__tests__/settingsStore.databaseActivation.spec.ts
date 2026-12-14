@@ -31,7 +31,13 @@ it.each([
   const store = useSettingsStore();
   await store.initEditorSettings();
   await store.updateEditorSettingsAndPersist({ sidebarAutoExpandOnDatabaseActivation: !enabled, sidebarTableDoubleClickAction: doubleClickAction });
-  await store.updateEditorSettingsAndPersist({ sidebarAutoExpandOnDatabaseActivation: enabled, sidebarBrowseObjectsOnDatabaseActivation: false });
+  await store.updateEditorSettingsAndPersist({
+    sidebarAutoExpandOnDatabaseActivation: enabled,
+    sidebarDatabaseNodeOpenAction: "browse-objects",
+    sidebarSchemaNodeOpenAction: "default-query",
+    sidebarTableGroupOpenAction: "new-query",
+  });
+  await store.updateEditorSettingsAndPersist({ sidebarConnectionOpenAction: "default-query" });
   const saved = backend.saveEditorSettings.mock.calls.at(-1)![0];
   expect(saved.sidebarAutoExpandOnDatabaseActivation).toBe(enabled);
   expect(saved.sidebarTableDoubleClickAction).toBe(doubleClickAction);
@@ -41,7 +47,35 @@ it.each([
   await restored.initEditorSettings();
   expect(restored.editorSettings.sidebarAutoExpandOnDatabaseActivation).toBe(enabled);
   expect(restored.editorSettings.sidebarTableDoubleClickAction).toBe(doubleClickAction);
-  expect(restored.editorSettings.sidebarBrowseObjectsOnDatabaseActivation).toBe(false);
+  expect(restored.editorSettings).toMatchObject({
+    sidebarDatabaseNodeOpenAction: "browse-objects",
+    sidebarSchemaNodeOpenAction: "default-query",
+    sidebarTableGroupOpenAction: "new-query",
+    sidebarConnectionOpenAction: "default-query",
+  });
+  expect(saved).not.toHaveProperty("sidebarBrowseObjectsOnDatabaseActivation");
+});
+
+it("persists the node action migration once for profiles with the legacy browse switch", async () => {
+  const { sidebarDatabaseNodeOpenAction: _database, sidebarSchemaNodeOpenAction: _schema, sidebarTableGroupOpenAction: _tables, ...legacy } = DEFAULT_EDITOR_SETTINGS;
+  backend.loadEditorSettings.mockResolvedValue({ ...legacy, sidebarConnectionOpenAction: "default-query", sidebarBrowseObjectsOnDatabaseActivation: true });
+
+  await useSettingsStore().initEditorSettings();
+
+  expect(backend.saveEditorSettings).toHaveBeenCalledOnce();
+  const saved = backend.saveEditorSettings.mock.calls[0]![0];
+  expect(saved).toMatchObject({
+    sidebarConnectionOpenAction: "default-query",
+    sidebarDatabaseNodeOpenAction: "browse-objects",
+    sidebarSchemaNodeOpenAction: "browse-objects",
+    sidebarTableGroupOpenAction: "browse-objects",
+  });
+  expect(saved).not.toHaveProperty("sidebarBrowseObjectsOnDatabaseActivation");
+
+  backend.loadEditorSettings.mockResolvedValue(saved);
+  setActivePinia(createPinia());
+  await useSettingsStore().initEditorSettings();
+  expect(backend.saveEditorSettings).toHaveBeenCalledOnce();
 });
 
 it("migrates the legacy boolean table click navigation setting", () => {

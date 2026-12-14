@@ -129,26 +129,14 @@ test("single-click activation expands database and schema rows without browsing 
   assert.equal(treeNodeRowDoubleClickAction("schema", true), "none");
 });
 
-test("single-click activation expands and browses database and schema rows when enabled", () => {
-  assert.equal(treeNodeRowAction("database", true, "single", "postgres", true, true), "open-object-browser-and-expand");
-  assert.equal(treeNodeRowAction("schema", false, "single", "postgres", true, true), "open-object-browser");
-  assert.equal(treeNodeRowDoubleClickAction("database", true, "single", true, "postgres", false, true), "none");
-});
-
 test("double-click activation keeps the first click selection-only", () => {
   assert.equal(treeNodeRowAction("database", true, "double"), "none");
   assert.equal(treeNodeRowAction("schema", true, "double"), "none");
-  assert.equal(treeNodeRowAction("database", true, "double", "postgres", true, true), "none");
 });
 
-test("double-click activation only expands database and schema rows when browsing is disabled", () => {
-  assert.equal(treeNodeRowDoubleClickAction("database", true, "double", true, "postgres", false, false), "toggle");
-  assert.equal(treeNodeRowDoubleClickAction("schema", true, "double", false, "postgres", false, false), "none");
-});
-
-test("double-click activation expands and browses database and schema rows when enabled", () => {
-  assert.equal(treeNodeRowDoubleClickAction("database", true, "double", true, "postgres", false, true), "open-object-browser-and-expand");
-  assert.equal(treeNodeRowDoubleClickAction("schema", true, "double", false, "postgres", false, true), "open-object-browser");
+test("double-click activation falls back to expanding database and schema rows", () => {
+  assert.equal(treeNodeRowDoubleClickAction("database", true, "double", true, "postgres"), "toggle");
+  assert.equal(treeNodeRowDoubleClickAction("schema", true, "double", false, "postgres"), "none");
 });
 
 test("double click does not open object browser for non-browsable rows", () => {

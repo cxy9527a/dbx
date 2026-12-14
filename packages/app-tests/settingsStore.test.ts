@@ -614,16 +614,23 @@ test("defaults sidebar activation to single click", () => {
   assert.equal(normalizeEditorSettings({}).sidebarActivation, "single");
 });
 
-test("preserves object browsing for legacy sidebar settings", () => {
-  assert.equal(DEFAULT_EDITOR_SETTINGS.sidebarBrowseObjectsOnDatabaseActivation, false);
-  assert.equal(DEFAULT_EDITOR_SETTINGS.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion, SIDEBAR_BROWSE_OBJECTS_MIGRATION_VERSION);
-  assert.equal(normalizeEditorSettings({}).sidebarBrowseObjectsOnDatabaseActivation, false);
-  assert.equal(normalizeEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: true }).sidebarBrowseObjectsOnDatabaseActivation, true);
-  assert.equal(normalizeEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: false }).sidebarBrowseObjectsOnDatabaseActivation, false);
-  assert.equal(normalizeEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: "yes" as any }).sidebarBrowseObjectsOnDatabaseActivation, false);
-  assert.equal(normalizeEditorSettings({ sidebarOpenDatabaseOnSingleClick: true } as any).sidebarBrowseObjectsOnDatabaseActivation, true);
-  assert.equal(normalizeEditorSettings({ sidebarOpenDatabaseOnSingleClick: false } as any).sidebarBrowseObjectsOnDatabaseActivation, true);
-  assert.equal(normalizeEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: false, sidebarOpenDatabaseOnSingleClick: true } as any).sidebarBrowseObjectsOnDatabaseActivation, false);
+test("maps legacy sidebar browsing and query choices to node actions", () => {
+  assert.equal(normalizeEditorSettings({}).sidebarDatabaseNodeOpenAction, "new-query");
+  assert.equal(normalizeEditorSettings({}).sidebarSchemaNodeOpenAction, "new-query");
+  assert.equal(normalizeEditorSettings({}).sidebarTableGroupOpenAction, "expand");
+  const browse = normalizeEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: true, sidebarConnectionOpenAction: "default-query" });
+  assert.equal(browse.sidebarDatabaseNodeOpenAction, "browse-objects");
+  assert.equal(browse.sidebarSchemaNodeOpenAction, "browse-objects");
+  assert.equal(browse.sidebarTableGroupOpenAction, "browse-objects");
+  assert.equal(browse.sidebarConnectionOpenAction, "default-query");
+  const query = normalizeEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: false, sidebarConnectionOpenAction: "default-query" });
+  assert.equal(query.sidebarDatabaseNodeOpenAction, "default-query");
+  assert.equal(query.sidebarSchemaNodeOpenAction, "default-query");
+  assert.equal(query.sidebarTableGroupOpenAction, "expand");
+  assert.equal(normalizeEditorSettings({ sidebarOpenDatabaseOnSingleClick: true }).sidebarDatabaseNodeOpenAction, "browse-objects");
+  assert.equal(normalizeEditorSettings({ sidebarOpenDatabaseOnSingleClick: false }).sidebarDatabaseNodeOpenAction, "browse-objects");
+  assert.equal(normalizeEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: false, sidebarOpenDatabaseOnSingleClick: true }).sidebarDatabaseNodeOpenAction, "new-query");
+  assert.equal(normalizeEditorSettings({ sidebarDatabaseNodeOpenAction: "new-query", sidebarBrowseObjectsOnDatabaseActivation: true }).sidebarDatabaseNodeOpenAction, "new-query");
 });
 
 test("migrates existing settings once and preserves a later explicit opt-out", async () => {
@@ -636,21 +643,21 @@ test("migrates existing settings once and preserves a later explicit opt-out", a
       const migratedStore = useSettingsStore();
       await migratedStore.initEditorSettings();
 
-      assert.equal(migratedStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation, true);
+      assert.equal(migratedStore.editorSettings.sidebarDatabaseNodeOpenAction, "browse-objects");
       assert.equal(migratedStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion, SIDEBAR_BROWSE_OBJECTS_MIGRATION_VERSION);
       await vi.waitFor(() => {
         const saved = JSON.parse(localStorage.getItem("dbx-app-state:editor_settings") || "{}") as Record<string, unknown>;
-        assert.equal(saved.sidebarBrowseObjectsOnDatabaseActivation, true);
+        assert.equal(saved.sidebarDatabaseNodeOpenAction, "browse-objects");
         assert.equal(saved.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion, SIDEBAR_BROWSE_OBJECTS_MIGRATION_VERSION);
       });
 
-      migratedStore.updateEditorSettings({ sidebarBrowseObjectsOnDatabaseActivation: false });
-      await vi.waitFor(() => assert.equal(migratedStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation, false));
+      await migratedStore.updateEditorSettingsAndPersist({ sidebarDatabaseNodeOpenAction: "new-query" });
 
       setActivePinia(createPinia());
       const reloadedStore = useSettingsStore();
       await reloadedStore.initEditorSettings();
-      assert.equal(reloadedStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation, false);
+      assert.equal(reloadedStore.editorSettings.sidebarDatabaseNodeOpenAction, "new-query");
+      assert.equal(reloadedStore.editorSettings.sidebarSchemaNodeOpenAction, "browse-objects");
     },
   );
 });

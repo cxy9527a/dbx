@@ -47,7 +47,19 @@ import { normalizeRedisKeyTemplates } from "@/lib/redis/redisKeyTemplates";
 import { REDIS_DATABASE_DISPLAY_LIMIT_DEFAULT, REDIS_DATABASE_DISPLAY_LIMIT_MIN, REDIS_DATABASE_DISPLAY_LIMIT_MAX } from "@/lib/redis/redisDatabaseAlias";
 import { normalizeSidebarHiddenTablePrefixes } from "@/lib/sidebar/sidebarTableNameDisplay";
 import { normalizeSidebarCopyTableNameSeparator } from "@/lib/sidebar/sidebarTableNameCopy";
-import { normalizeSidebarConnectionOpenAction, normalizeSidebarTableDoubleClickAction, type SidebarActivation, type SidebarConnectionOpenAction, type SidebarTableDoubleClickAction } from "@/lib/sidebar/treeNodeClick";
+import {
+  migrateLegacySidebarOpenActions,
+  normalizeSidebarConnectionOpenAction,
+  normalizeSidebarNodeOpenAction,
+  normalizeSidebarTableDoubleClickAction,
+  normalizeSidebarTableGroupOpenAction,
+  type LegacySidebarOpenActionSettings,
+  type SidebarActivation,
+  type SidebarConnectionOpenAction,
+  type SidebarDatabaseNodeOpenAction,
+  type SidebarTableDoubleClickAction,
+  type SidebarTableGroupOpenAction,
+} from "@/lib/sidebar/treeNodeClick";
 import { normalizeCellMenuPreferences, type CellMenuPreferences } from "@/lib/dataGrid/cellMenuPreferences";
 import { normalizeTabMenuPreferences, type TabMenuPreferences } from "@/lib/tabs/tabMenuPreferences";
 import { normalizeSidebarMenuPinnedActions, normalizeSidebarMenuOrder, type SidebarMenuLayout, type SidebarMenuPinnedActions, type SidebarMenuOrder } from "@/lib/sidebar/sidebarMenuPreferences";
@@ -1317,10 +1329,12 @@ export interface EditorSettings {
   autoSelectActiveSidebarNode: boolean;
   sidebarPinDefaultDatabase: boolean;
   sidebarShowPinnedObjects: boolean;
-  sidebarBrowseObjectsOnDatabaseActivation: boolean;
   sidebarAutoExpandOnDatabaseActivation: boolean;
   sidebarTableDoubleClickAction: SidebarTableDoubleClickAction;
   sidebarConnectionOpenAction: SidebarConnectionOpenAction;
+  sidebarDatabaseNodeOpenAction: SidebarDatabaseNodeOpenAction;
+  sidebarSchemaNodeOpenAction: SidebarDatabaseNodeOpenAction;
+  sidebarTableGroupOpenAction: SidebarTableGroupOpenAction;
   sidebarBrowseObjectsOnDatabaseActivationMigrationVersion: number;
   openTabsRestoreMode: OpenTabsRestoreMode;
   autoReloadRestoredDataTabsOnOpen: boolean;
@@ -1773,10 +1787,12 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   autoSelectActiveSidebarNode: false,
   sidebarPinDefaultDatabase: true,
   sidebarShowPinnedObjects: false,
-  sidebarBrowseObjectsOnDatabaseActivation: false,
   sidebarAutoExpandOnDatabaseActivation: true,
   sidebarTableDoubleClickAction: "default",
   sidebarConnectionOpenAction: "new-query",
+  sidebarDatabaseNodeOpenAction: "new-query",
+  sidebarSchemaNodeOpenAction: "new-query",
+  sidebarTableGroupOpenAction: "expand",
   sidebarBrowseObjectsOnDatabaseActivationMigrationVersion: SIDEBAR_BROWSE_OBJECTS_MIGRATION_VERSION,
   openTabsRestoreMode: "all",
   autoReloadRestoredDataTabsOnOpen: false,
@@ -2334,10 +2350,11 @@ function normalizeTableInfoTab(value: unknown): TableInfoTab {
   return typeof value === "string" && TABLE_INFO_TABS.has(value as TableInfoTab) ? (value as TableInfoTab) : DEFAULT_EDITOR_SETTINGS.tableInfoActiveTab;
 }
 
-export function normalizeEditorSettings(settings: Partial<EditorSettings>, existing?: EditorSettings): EditorSettings {
+export function normalizeEditorSettings(settings: Partial<EditorSettings> & LegacySidebarOpenActionSettings, existing?: EditorSettings): EditorSettings {
   const legacyExcludeDdlStorage = (settings as { excludeDdlStorage?: unknown }).excludeDdlStorage;
   const legacyTimeoutSettings = settings as Partial<EditorSettings> & { queryTimeoutSecs?: unknown; queryTimeoutInheritanceMigrationVersion?: unknown };
-  const legacySidebarOpenDatabaseOnSingleClick = (settings as Partial<EditorSettings> & { sidebarOpenDatabaseOnSingleClick?: unknown }).sidebarOpenDatabaseOnSingleClick;
+  const legacySidebarOpenActions = migrateLegacySidebarOpenActions(settings);
+  const sidebarConnectionOpenAction = normalizeSidebarConnectionOpenAction(settings.sidebarConnectionOpenAction, settings.openQueryOnConnectionOpen);
   const legacySidebarTableClickNavigation = (settings as Partial<EditorSettings> & { sidebarTableClickNavigation?: unknown }).sidebarTableClickNavigation;
   const legacyDataGridAutoHideFilterBuilder = (settings as Partial<EditorSettings> & { dataGridAutoHideFilterBuilder?: unknown }).dataGridAutoHideFilterBuilder;
   const hasDataGridKeepFilterEditorExpanded = Object.prototype.hasOwnProperty.call(settings, "dataGridKeepFilterEditorExpanded");
@@ -2635,15 +2652,11 @@ export function normalizeEditorSettings(settings: Partial<EditorSettings>, exist
     sidebarPinDefaultDatabase: typeof settings.sidebarPinDefaultDatabase === "boolean" ? settings.sidebarPinDefaultDatabase : DEFAULT_EDITOR_SETTINGS.sidebarPinDefaultDatabase,
     sidebarShowPinnedObjects: typeof settings.sidebarShowPinnedObjects === "boolean" ? settings.sidebarShowPinnedObjects : DEFAULT_EDITOR_SETTINGS.sidebarShowPinnedObjects,
     sidebarTableDoubleClickAction: normalizeSidebarTableDoubleClickAction(settings.sidebarTableDoubleClickAction, legacySidebarTableClickNavigation),
-    sidebarConnectionOpenAction: normalizeSidebarConnectionOpenAction(settings.sidebarConnectionOpenAction, (settings as { openQueryOnConnectionOpen?: unknown }).openQueryOnConnectionOpen),
+    sidebarConnectionOpenAction,
+    sidebarDatabaseNodeOpenAction: normalizeSidebarNodeOpenAction(settings.sidebarDatabaseNodeOpenAction) ?? legacySidebarOpenActions.sidebarDatabaseNodeOpenAction ?? sidebarConnectionOpenAction,
+    sidebarSchemaNodeOpenAction: normalizeSidebarNodeOpenAction(settings.sidebarSchemaNodeOpenAction) ?? legacySidebarOpenActions.sidebarSchemaNodeOpenAction ?? sidebarConnectionOpenAction,
+    sidebarTableGroupOpenAction: normalizeSidebarTableGroupOpenAction(settings.sidebarTableGroupOpenAction) ?? legacySidebarOpenActions.sidebarTableGroupOpenAction ?? DEFAULT_EDITOR_SETTINGS.sidebarTableGroupOpenAction,
     sidebarAutoExpandOnDatabaseActivation: typeof settings.sidebarAutoExpandOnDatabaseActivation === "boolean" ? settings.sidebarAutoExpandOnDatabaseActivation : DEFAULT_EDITOR_SETTINGS.sidebarAutoExpandOnDatabaseActivation,
-    sidebarBrowseObjectsOnDatabaseActivation:
-      typeof settings.sidebarBrowseObjectsOnDatabaseActivation === "boolean"
-        ? settings.sidebarBrowseObjectsOnDatabaseActivation
-        : typeof legacySidebarOpenDatabaseOnSingleClick === "boolean"
-          ? // The legacy false value only disabled single-click browsing; double-click still opened the browser.
-            true
-          : DEFAULT_EDITOR_SETTINGS.sidebarBrowseObjectsOnDatabaseActivation,
     sidebarBrowseObjectsOnDatabaseActivationMigrationVersion:
       typeof settings.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion === "number" && settings.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion >= SIDEBAR_BROWSE_OBJECTS_MIGRATION_VERSION
         ? Math.floor(settings.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion)
@@ -2791,8 +2804,16 @@ export function normalizeEditorSettings(settings: Partial<EditorSettings>, exist
  * from the returned patch so it never reaches apply/mark/save.
  */
 function migrateLegacyEditorSettingsPatch(partial: Partial<EditorSettings>): Partial<EditorSettings> {
-  const patch = partial as Partial<EditorSettings> & { dataGridAutoHideFilterBuilder?: unknown; excludeDdlStorage?: unknown; sidebarTableClickNavigation?: unknown };
-  const { dataGridAutoHideFilterBuilder: legacyAutoHide, excludeDdlStorage: legacyExcludeStorage, sidebarTableClickNavigation: legacyTableClickNavigation, ...current } = patch;
+  const patch = partial as Partial<EditorSettings> & LegacySidebarOpenActionSettings & { dataGridAutoHideFilterBuilder?: unknown; excludeDdlStorage?: unknown; sidebarTableClickNavigation?: unknown };
+  const {
+    dataGridAutoHideFilterBuilder: legacyAutoHide,
+    excludeDdlStorage: legacyExcludeStorage,
+    sidebarTableClickNavigation: legacyTableClickNavigation,
+    openQueryOnConnectionOpen: _legacyOpenQuery,
+    sidebarBrowseObjectsOnDatabaseActivation: _legacyBrowseObjects,
+    sidebarOpenDatabaseOnSingleClick: _legacyOpenDatabaseOnSingleClick,
+    ...current
+  } = patch;
   if (!Object.prototype.hasOwnProperty.call(patch, "dataGridKeepFilterEditorExpanded") && typeof legacyAutoHide === "boolean") {
     current.dataGridKeepFilterEditorExpanded = !legacyAutoHide;
   }
@@ -2805,7 +2826,7 @@ function migrateLegacyEditorSettingsPatch(partial: Partial<EditorSettings>): Par
   if (!Object.prototype.hasOwnProperty.call(patch, "sidebarTableDoubleClickAction") && typeof legacyTableClickNavigation === "boolean") {
     current.sidebarTableDoubleClickAction = legacyTableClickNavigation ? "new-tab" : "default";
   }
-  return current;
+  return { ...current, ...migrateLegacySidebarOpenActions(patch) };
 }
 
 function loadLegacyEditorSettings(): EditorSettings | null {
@@ -3014,14 +3035,10 @@ export const useSettingsStore = defineStore("settings", () => {
         // settings that are temporarily unavailable.
         const saved = await api.loadEditorSettings();
         if (saved && typeof saved === "object" && !Array.isArray(saved)) {
-          const savedSettings = saved as Partial<EditorSettings>;
-          const normalized = normalizeEditorSettings(savedSettings);
+          const savedSettings = saved as Partial<EditorSettings> & LegacySidebarOpenActionSettings;
           const needsSidebarBrowseObjectsMigration = typeof savedSettings.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion !== "number" || savedSettings.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion < SIDEBAR_BROWSE_OBJECTS_MIGRATION_VERSION;
-          if (needsSidebarBrowseObjectsMigration) {
-            // Before this migration, a false value still preserved double-click browsing.
-            normalized.sidebarBrowseObjectsOnDatabaseActivation = true;
-            normalized.sidebarBrowseObjectsOnDatabaseActivationMigrationVersion = SIDEBAR_BROWSE_OBJECTS_MIGRATION_VERSION;
-          }
+          const normalized = normalizeEditorSettings(needsSidebarBrowseObjectsMigration ? { ...savedSettings, sidebarBrowseObjectsOnDatabaseActivation: true } : savedSettings);
+          const needsSidebarNodeOpenActionsMigration = savedSettings.sidebarDatabaseNodeOpenAction === undefined || savedSettings.sidebarSchemaNodeOpenAction === undefined || savedSettings.sidebarTableGroupOpenAction === undefined;
           editorSettings.value = normalized;
           persistedAlwaysOnTopToolbarVisibility = normalized.toolbarItems.alwaysOnTop;
           persistedGlobalTimeoutScopes.value = {
@@ -3055,6 +3072,7 @@ export const useSettingsStore = defineStore("settings", () => {
             needsCompletionDelayDefaultMigration ||
             needsTabNavigationShortcutMigration ||
             needsSidebarBrowseObjectsMigration ||
+            needsSidebarNodeOpenActionsMigration ||
             needsDataGridExtractorOptionsMigration ||
             needsDataGridVisibleCopyExtractorsMigration
           ) {
@@ -3727,10 +3745,12 @@ export const useSettingsStore = defineStore("settings", () => {
     if (partial.autoSelectActiveSidebarNode !== undefined) editorSettings.value.autoSelectActiveSidebarNode = partial.autoSelectActiveSidebarNode;
     if (partial.sidebarPinDefaultDatabase !== undefined) editorSettings.value.sidebarPinDefaultDatabase = partial.sidebarPinDefaultDatabase === true;
     if (partial.sidebarShowPinnedObjects !== undefined) editorSettings.value.sidebarShowPinnedObjects = partial.sidebarShowPinnedObjects === true;
-    if (partial.sidebarBrowseObjectsOnDatabaseActivation !== undefined) editorSettings.value.sidebarBrowseObjectsOnDatabaseActivation = partial.sidebarBrowseObjectsOnDatabaseActivation === true;
     if (partial.sidebarAutoExpandOnDatabaseActivation !== undefined) editorSettings.value.sidebarAutoExpandOnDatabaseActivation = partial.sidebarAutoExpandOnDatabaseActivation === true;
     if (partial.sidebarTableDoubleClickAction !== undefined) editorSettings.value.sidebarTableDoubleClickAction = normalizeSidebarTableDoubleClickAction(partial.sidebarTableDoubleClickAction);
     if (partial.sidebarConnectionOpenAction !== undefined) editorSettings.value.sidebarConnectionOpenAction = normalizeSidebarConnectionOpenAction(partial.sidebarConnectionOpenAction);
+    if (partial.sidebarDatabaseNodeOpenAction !== undefined) editorSettings.value.sidebarDatabaseNodeOpenAction = normalizeSidebarNodeOpenAction(partial.sidebarDatabaseNodeOpenAction) ?? DEFAULT_EDITOR_SETTINGS.sidebarDatabaseNodeOpenAction;
+    if (partial.sidebarSchemaNodeOpenAction !== undefined) editorSettings.value.sidebarSchemaNodeOpenAction = normalizeSidebarNodeOpenAction(partial.sidebarSchemaNodeOpenAction) ?? DEFAULT_EDITOR_SETTINGS.sidebarSchemaNodeOpenAction;
+    if (partial.sidebarTableGroupOpenAction !== undefined) editorSettings.value.sidebarTableGroupOpenAction = normalizeSidebarTableGroupOpenAction(partial.sidebarTableGroupOpenAction) ?? DEFAULT_EDITOR_SETTINGS.sidebarTableGroupOpenAction;
     if (partial.openTabsRestoreMode !== undefined) editorSettings.value.openTabsRestoreMode = normalizeOpenTabsRestoreMode(partial.openTabsRestoreMode);
     if (partial.autoReloadRestoredDataTabsOnOpen !== undefined) editorSettings.value.autoReloadRestoredDataTabsOnOpen = partial.autoReloadRestoredDataTabsOnOpen === true;
     if (partial.disconnectTabHandlingMode !== undefined) editorSettings.value.disconnectTabHandlingMode = normalizeDisconnectTabHandlingMode(partial.disconnectTabHandlingMode);

@@ -67,6 +67,25 @@ describe("settingsTransfer", () => {
     expect(parseSettingsTransferFile(fileWith({ sidebarConnectionOpenAction: "open" })).ok).toBe(false);
   });
 
+  it("round-trips independent sidebar node actions", () => {
+    const actions = { sidebarDatabaseNodeOpenAction: "browse-objects", sidebarSchemaNodeOpenAction: "new-query", sidebarTableGroupOpenAction: "default-query" } as const;
+    const result = parseSettingsTransferFile(serializeSettingsTransfer({ ...DEFAULT_EDITOR_SETTINGS, ...actions }));
+    expect(result).toMatchObject({ ok: true, value: { editorSettings: actions } });
+    for (const key of Object.keys(actions)) {
+      expect(transferCategoryForKey(key)).toBe("navigation");
+      expect(parseSettingsTransferFile(fileWith({ [key]: "invalid" })).ok).toBe(false);
+    }
+  });
+
+  it("maps legacy browse settings without overriding explicit node actions", () => {
+    const result = parseSettingsTransferFile(fileWith({ sidebarConnectionOpenAction: "default-query", sidebarBrowseObjectsOnDatabaseActivation: true, sidebarSchemaNodeOpenAction: "new-query" }));
+    expect(result).toMatchObject({
+      ok: true,
+      value: { editorSettings: { sidebarConnectionOpenAction: "default-query", sidebarDatabaseNodeOpenAction: "browse-objects", sidebarSchemaNodeOpenAction: "new-query", sidebarTableGroupOpenAction: "browse-objects" } },
+    });
+    if (result.ok) expect(result.value.editorSettings).not.toHaveProperty("sidebarBrowseObjectsOnDatabaseActivation");
+  });
+
   it("migrates the retired connection-open toggle in settings transfers", () => {
     const legacyTrue = parseSettingsTransferFile(fileWith({ openQueryOnConnectionOpen: true, fontSize: 14 }));
     expect(legacyTrue.ok).toBe(true);

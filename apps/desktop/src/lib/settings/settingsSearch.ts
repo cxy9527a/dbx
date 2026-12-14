@@ -234,6 +234,13 @@ export const SETTINGS_SEARCH_DEFINITIONS: readonly SettingsSearchDefinition[] = 
   },
   { id: "editor-prefill-query", category: "navigation", titleKey: "settings.prefillNewQueryWithSelect", descriptionKey: "settings.prefillNewQueryWithSelectDescription", targetId: "navigation" },
   { id: "navigation-connection-open-action", category: "navigation", titleKey: "settings.sidebarConnectionOpenAction", descriptionKey: "settings.sidebarConnectionOpenActionDescription", targetId: "navigation" },
+  {
+    id: "navigation-database-node-open-actions",
+    category: "navigation",
+    titleKey: "settings.sidebarDatabaseNodeOpenActions",
+    keywordKeys: ["settings.sidebarDatabaseNodeOpenAction", "settings.sidebarSchemaNodeOpenAction", "settings.sidebarTableGroupOpenAction", "contextMenu.openObjectBrowser", "settings.sidebarConnectionOpenActionDefaultQuery", "settings.sidebarConnectionOpenActionNewQuery"],
+    targetId: "navigation",
+  },
   { id: "editor-generate-sql-include-database", category: "editor", titleKey: "settings.generateSqlIncludeDatabaseName", descriptionKey: "settings.generateSqlIncludeDatabaseNameDescription", targetId: "editor" },
   { id: "editor-generate-sql-quote-identifiers", category: "editor", titleKey: "settings.generateSqlQuoteIdentifiers", descriptionKey: "settings.generateSqlQuoteIdentifiersDescription", targetId: "editor" },
   { id: "editor-format-sql-on-sql-file-save", category: "editor", titleKey: "settings.formatSqlOnSqlFileSave", descriptionKey: "settings.formatSqlOnSqlFileSaveDescription", targetId: "editor" },
@@ -436,7 +443,6 @@ export const SETTINGS_SEARCH_DEFINITIONS: readonly SettingsSearchDefinition[] = 
   { id: "navigation-search-opened-databases-only", category: "navigation", titleKey: "settings.sidebarSearchOpenedDatabasesOnly", descriptionKey: "settings.sidebarSearchOpenedDatabasesOnlyDescription", targetId: "navigation" },
   { id: "navigation-active-node", category: "navigation", titleKey: "settings.autoSelectActiveSidebarNode", descriptionKey: "settings.autoSelectActiveSidebarNodeDescription", targetId: "navigation" },
   { id: "navigation-sidebar-pin-default-database", category: "navigation", titleKey: "settings.sidebarPinDefaultDatabase", descriptionKey: "settings.sidebarPinDefaultDatabaseDescription", targetId: "navigation" },
-  { id: "navigation-browse-objects-on-database-activation", category: "navigation", titleKey: "settings.sidebarBrowseObjectsOnDatabaseActivation", descriptionKey: "settings.sidebarBrowseObjectsOnDatabaseActivationDescription", targetId: "navigation" },
   { id: "navigation-auto-expand-on-database-activation", category: "navigation", titleKey: "settings.sidebarAutoExpandOnDatabaseActivation", descriptionKey: "settings.sidebarAutoExpandOnDatabaseActivationDescription", targetId: "navigation" },
   { id: "navigation-table-double-click-action", category: "navigation", titleKey: "settings.sidebarTableDoubleClickAction", descriptionKey: "settings.sidebarTableDoubleClickActionDescription", targetId: "navigation" },
   {

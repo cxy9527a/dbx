@@ -175,6 +175,7 @@ import {
   supportsConnectionQueryActions,
   supportsAiAssistantContext,
   supportsFieldLineage,
+  supportsObjectBrowser,
   supportsObjectBrowserTreeNode,
   supportsDataDictionary,
   supportsSchemaDiagram,
@@ -205,6 +206,8 @@ import {
   sqlServerSecurityPrincipalKind,
   treeNodeRowAction,
   treeNodeRowDoubleClickAction,
+  type SidebarDatabaseNodeOpenAction,
+  type SidebarTableGroupOpenAction,
 } from "@/lib/sidebar/treeNodeClick";
 import { customTypeCapabilities, supportsOracleFamilyTypeManagement, supportsTypeObjectSource, supportsSchemaIndexManagement } from "@/lib/database/databaseObjectCapabilities";
 import { requestOracleTypeManagement } from "@/lib/table/oracleTypeManagementRequest";
@@ -559,6 +562,7 @@ function openModelGeneration() {
 const activeNode = shallowRef<TreeNode>(props.node);
 let acceptedSelectionIds: readonly string[] | null = null;
 let latestNavigationRequestId = 0;
+let lastClickedNode: SidebarActionTarget | undefined;
 
 function beginNavigationRequest(): number {
   latestNavigationRequestId += 1;
@@ -1489,6 +1493,8 @@ function openSqlServerSecurityDialog() {
 
 function runRowClickAction(clickDetail: number) {
   const node = activeNode.value;
+  const repeatedClick = clickDetail > 1 && (!lastClickedNode || matchesSidebarActionTarget(node, lastClickedNode));
+  lastClickedNode = createSidebarActionTarget(node);
   if (node.type === "load-more") {
     if (clickDetail > 1) return;
     beginNavigationRequest();
@@ -1511,15 +1517,13 @@ function runRowClickAction(clickDetail: number) {
     void openObjectBrowser(false, true);
     return;
   }
-  const action = treeNodeRowAction(
-    node.type,
-    canExpand.value,
-    settingsStore.editorSettings.sidebarActivation,
-    currentDatabaseType(),
-    settingsStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation,
-    canOpenObjectBrowser.value,
-    settingsStore.editorSettings.sidebarAutoExpandOnDatabaseActivation,
-  );
+  const settings = settingsStore.editorSettings;
+  const openAction = settings.sidebarActivation === "single" ? sidebarNodeOpenAction() : undefined;
+  if (openAction) {
+    if (!repeatedClick) openActivatedNode(openAction);
+    return;
+  }
+  const action = treeNodeRowAction(node.type, canExpand.value, settings.sidebarActivation, currentDatabaseType());
   // WebKit can keep incrementing click.detail while the pointer moves quickly
   // between adjacent rows. Nacos entries are idempotent navigation targets, so
   // do not mistake that rapid one-click switching for a double-click toggle.
@@ -1532,22 +1536,10 @@ function runRowClickAction(clickDetail: number) {
   // after that follow-up click has resolved to a real action, otherwise it
   // makes the first click's pending connection/expansion request look stale.
   const requestId = beginNavigationRequest();
-  // Activation preference: single-click activation also opens (or focuses)
-  // the connection's query page. It must stay behind the activation gate
-  // above so "double" activation keeps single clicks inert, and it must not
-  // return early: the native row action (expand, browse objects) still runs.
-  if (shouldOpenQueryOnActivation(node)) {
-    void newQuery({ reuseQueryTabByScope: settingsStore.editorSettings.sidebarConnectionOpenAction === "default-query" });
-  }
   if (action === "open-data") {
     scheduleOpenData(node);
   } else if (action === "locate-column") {
     locateColumnInDataGrid(node);
-  } else if (action === "open-object-browser") {
-    void openObjectBrowser(false, false, true);
-  } else if (action === "open-object-browser-and-expand") {
-    void openObjectBrowser(false, false, true);
-    if (!node.isExpanded) void toggle(requestId);
   } else if (action === "open-source") {
     openObjectSourceDialog(false);
   } else if (action === "open-extension-details") {
@@ -2048,15 +2040,16 @@ function requestDeleteSelectedNode(): boolean {
 }
 
 function onDoubleClick(event: MouseEvent) {
-  // In double-click activation mode the dblclick is the activation moment, so
-  // the query page opens here once. In single-click activation mode the first
-  // click of the sequence already opened it, and the trailing dblclick must
-  // keep its native gestures (for example the connection database browser).
-  if (settingsStore.editorSettings.sidebarActivation === "double" && shouldOpenQueryOnActivation(activeNode.value)) {
-    beginNavigationRequest();
-    void newQuery({ reuseQueryTabByScope: settingsStore.editorSettings.sidebarConnectionOpenAction === "default-query" });
+  const node = activeNode.value;
+  const settings = settingsStore.editorSettings;
+  if (dataTabOpenModeFromTreeClick(node.type, event, settings.shortcuts.openDataInNewTab) === "new-tab") return;
+  if (settings.sidebarActivation === "double") {
+    const openAction = sidebarNodeOpenAction();
+    if (openAction) {
+      openActivatedNode(openAction);
+      return;
+    }
   }
-  if (dataTabOpenModeFromTreeClick(activeNode.value.type, event, settingsStore.editorSettings.shortcuts.openDataInNewTab) === "new-tab") return;
   const tableDoubleClickPolicy = sidebarTablePointerDoubleClickPolicy(settingsStore.editorSettings.sidebarTableDoubleClickAction, canOpenStructureEditor.value);
   if (activeNode.value.type === "table" && tableDoubleClickPolicy !== "default") {
     beginNavigationRequest();
@@ -2076,14 +2069,12 @@ function onDoubleClick(event: MouseEvent) {
     void openObjectBrowser(false, true);
     return;
   }
-  // 双击对象分组行：与数据库行共用“激活时浏览对象”设置，开启时打开对象浏览器并直接选中该分组的分类；
-  // 关闭时走后面的通用逻辑（双击激活模式下展开/折叠）。
-  // 表级触发器分组带 tableName，属于表节点自身，继续走后面的展开逻辑。
-  const groupObjectFilter = settingsStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation ? objectBrowserFilterForGroupNode(activeNode.value.type, activeNode.value.tableName) : undefined;
+  const parentOpenAction = node.schema ? settings.sidebarSchemaNodeOpenAction : settings.sidebarDatabaseNodeOpenAction;
+  const groupObjectFilter = node.type !== "group-tables" && parentOpenAction === "browse-objects" && supportsObjectBrowser(rawDatabaseType()) ? objectBrowserFilterForGroupNode(node.type, node.tableName) : undefined;
   if (groupObjectFilter) {
     const requestId = beginNavigationRequest();
     void openObjectBrowser(false, false, false, groupObjectFilter);
-    if (settingsStore.editorSettings.sidebarActivation === "double" && settingsStore.editorSettings.sidebarAutoExpandOnDatabaseActivation && canExpand.value && !activeNode.value.isExpanded) {
+    if (settings.sidebarActivation === "double" && settings.sidebarAutoExpandOnDatabaseActivation && canExpand.value && !node.isExpanded) {
       void toggle(requestId);
     }
     return;
@@ -2094,16 +2085,7 @@ function onDoubleClick(event: MouseEvent) {
     if (!activeNode.value.isExpanded) void toggle(beginNavigationRequest());
     return;
   }
-  const action = treeNodeRowDoubleClickAction(
-    activeNode.value.type,
-    canOpenObjectBrowser.value,
-    settingsStore.editorSettings.sidebarActivation,
-    canExpand.value,
-    currentDatabaseType(),
-    canOpenConnectionDatabaseBrowser.value,
-    settingsStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation,
-    settingsStore.editorSettings.sidebarAutoExpandOnDatabaseActivation,
-  );
+  const action = treeNodeRowDoubleClickAction(node.type, canOpenObjectBrowser.value, settings.sidebarActivation, canExpand.value, currentDatabaseType(), canOpenConnectionDatabaseBrowser.value);
   // Most trailing dblclick events are intentionally inert in single-click
   // mode, but field and index rows have an explicit editor action.
   if (action === "none") return;
@@ -2116,9 +2098,6 @@ function onDoubleClick(event: MouseEvent) {
     void openDatabaseBrowser();
   } else if (action === "open-object-browser") {
     void openObjectBrowser(false, false, true);
-  } else if (action === "open-object-browser-and-expand") {
-    void openObjectBrowser(false, false, true);
-    void toggle(requestId);
   } else if (action === "open-data") {
     openDataImmediately(activeNode.value);
   } else if (action === "activate-data") {
@@ -2648,10 +2627,49 @@ function openSqlServerSelectTopRows(node: TreeNode, limit: number) {
   queryStore.createTab(node.connectionId, node.database, title, "query", node.schema, sql, node.catalog, { forceNew: true, forceWordWrap: true, schemaQualifiesSql: true });
 }
 
-function shouldOpenQueryOnActivation(node: TreeNode): boolean {
-  // The db-type gate matches the context menu's "New Query" entry, so
-  // specialized workbench connections keep their dedicated surfaces.
-  return shouldOpenQueryOnTreeNodeActivation(node, currentDatabaseType());
+function sidebarNodeOpenAction(): SidebarDatabaseNodeOpenAction | undefined {
+  const node = activeNode.value;
+  const settings = settingsStore.editorSettings;
+  if (!node.connectionId) return;
+  let action: SidebarTableGroupOpenAction;
+  switch (node.type) {
+    case "connection":
+      action = settings.sidebarConnectionOpenAction;
+      break;
+    case "database":
+    case "mongo-db":
+      action = settings.sidebarDatabaseNodeOpenAction;
+      break;
+    case "schema":
+      action = settings.sidebarSchemaNodeOpenAction;
+      break;
+    case "group-tables":
+      action = settings.sidebarTableGroupOpenAction;
+      break;
+    default:
+      return;
+  }
+  if (action === "expand") return;
+  if (action === "browse-objects") {
+    return supportsObjectBrowser(rawDatabaseType()) ? action : undefined;
+  }
+  if (shouldOpenQueryOnTreeNodeActivation(node, currentDatabaseType())) return action;
+}
+
+function openActivatedNode(action: SidebarDatabaseNodeOpenAction) {
+  const node = activeNode.value;
+  const settings = settingsStore.editorSettings;
+  const requestId = beginNavigationRequest();
+  if (action === "browse-objects") {
+    const isTableGroup = node.type === "group-tables";
+    void openObjectBrowser(false, false, !isTableGroup, isTableGroup ? "tables" : undefined);
+    if (settings.sidebarAutoExpandOnDatabaseActivation && canExpand.value && (!node.isExpanded || (!isTableGroup && settings.sidebarActivation === "double"))) {
+      void toggle(requestId);
+    }
+    return;
+  }
+  void newQuery({ reuseQueryTabByScope: action === "default-query" });
+  if (node.type !== "group-tables" && canExpand.value) void toggle(requestId);
 }
 
 async function newQuery(options: { reuseQueryTabByScope?: boolean } = {}) {

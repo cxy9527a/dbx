@@ -1114,6 +1114,9 @@ watch(editingShortcutId, () => modifierDoubleTapRecorder.reset(), { flush: "sync
 const editSidebarActivation = ref(settingsStore.editorSettings.sidebarActivation);
 const editSidebarShowPinnedObjects = ref(settingsStore.editorSettings.sidebarShowPinnedObjects);
 const editSidebarConnectionOpenAction = ref<SidebarConnectionOpenAction>(settingsStore.editorSettings.sidebarConnectionOpenAction);
+const editSidebarDatabaseNodeOpenAction = ref(settingsStore.editorSettings.sidebarDatabaseNodeOpenAction);
+const editSidebarSchemaNodeOpenAction = ref(settingsStore.editorSettings.sidebarSchemaNodeOpenAction);
+const editSidebarTableGroupOpenAction = ref(settingsStore.editorSettings.sidebarTableGroupOpenAction);
 const editSidebarColumnDoubleClickAction = ref(settingsStore.editorSettings.sidebarColumnDoubleClickAction);
 const editSidebarObjectDisplay = ref(settingsStore.editorSettings.sidebarObjectDisplay);
 const editSidebarSimpleHideIndexes = ref(settingsStore.editorSettings.sidebarSimpleHideIndexes);
@@ -1124,8 +1127,8 @@ const editSidebarTableSearchEnabled = ref(settingsStore.editorSettings.sidebarTa
 const editSidebarSearchOpenedDatabasesOnly = ref(settingsStore.editorSettings.sidebarSearchOpenedDatabasesOnly);
 const editAutoSelectActiveSidebarNode = ref(settingsStore.editorSettings.autoSelectActiveSidebarNode);
 const editSidebarPinDefaultDatabase = ref(settingsStore.editorSettings.sidebarPinDefaultDatabase);
-const editSidebarBrowseObjectsOnDatabaseActivation = ref(settingsStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation);
 const editSidebarAutoExpandOnDatabaseActivation = ref(settingsStore.editorSettings.sidebarAutoExpandOnDatabaseActivation);
+const canAutoExpandWhenBrowsingObjects = computed(() => [editSidebarDatabaseNodeOpenAction.value, editSidebarSchemaNodeOpenAction.value, editSidebarTableGroupOpenAction.value].includes("browse-objects"));
 const editSidebarTableDoubleClickAction = ref(settingsStore.editorSettings.sidebarTableDoubleClickAction);
 const editOpenTabsRestoreMode = ref<OpenTabsRestoreMode>(settingsStore.editorSettings.openTabsRestoreMode);
 const editAutoReloadRestoredDataTabsOnOpen = ref(settingsStore.editorSettings.autoReloadRestoredDataTabsOnOpen);
@@ -1568,6 +1571,9 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     sidebarActivation: editSidebarActivation.value,
     sidebarShowPinnedObjects: editSidebarShowPinnedObjects.value,
     sidebarConnectionOpenAction: editSidebarConnectionOpenAction.value,
+    sidebarDatabaseNodeOpenAction: editSidebarDatabaseNodeOpenAction.value,
+    sidebarSchemaNodeOpenAction: editSidebarSchemaNodeOpenAction.value,
+    sidebarTableGroupOpenAction: editSidebarTableGroupOpenAction.value,
     sidebarColumnDoubleClickAction: editSidebarColumnDoubleClickAction.value,
     sidebarObjectDisplay: editSidebarObjectDisplay.value,
     sidebarSimpleHideIndexes: editSidebarSimpleHideIndexes.value,
@@ -1576,7 +1582,6 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     sidebarSearchOpenedDatabasesOnly: editSidebarSearchOpenedDatabasesOnly.value,
     autoSelectActiveSidebarNode: editAutoSelectActiveSidebarNode.value,
     sidebarPinDefaultDatabase: editSidebarPinDefaultDatabase.value,
-    sidebarBrowseObjectsOnDatabaseActivation: editSidebarBrowseObjectsOnDatabaseActivation.value,
     sidebarAutoExpandOnDatabaseActivation: editSidebarAutoExpandOnDatabaseActivation.value,
     sidebarTableDoubleClickAction: editSidebarTableDoubleClickAction.value,
     openTabsRestoreMode: editOpenTabsRestoreMode.value,
@@ -2449,6 +2454,9 @@ function syncEditorSettingsDraftFromStore() {
   editSidebarActivation.value = settingsStore.editorSettings.sidebarActivation;
   editSidebarShowPinnedObjects.value = settingsStore.editorSettings.sidebarShowPinnedObjects;
   editSidebarConnectionOpenAction.value = settingsStore.editorSettings.sidebarConnectionOpenAction;
+  editSidebarDatabaseNodeOpenAction.value = settingsStore.editorSettings.sidebarDatabaseNodeOpenAction;
+  editSidebarSchemaNodeOpenAction.value = settingsStore.editorSettings.sidebarSchemaNodeOpenAction;
+  editSidebarTableGroupOpenAction.value = settingsStore.editorSettings.sidebarTableGroupOpenAction;
   editSidebarColumnDoubleClickAction.value = settingsStore.editorSettings.sidebarColumnDoubleClickAction;
   editSidebarObjectDisplay.value = settingsStore.editorSettings.sidebarObjectDisplay;
   editSidebarSimpleHideIndexes.value = settingsStore.editorSettings.sidebarSimpleHideIndexes;
@@ -2457,7 +2465,6 @@ function syncEditorSettingsDraftFromStore() {
   editSidebarSearchOpenedDatabasesOnly.value = settingsStore.editorSettings.sidebarSearchOpenedDatabasesOnly;
   editAutoSelectActiveSidebarNode.value = settingsStore.editorSettings.autoSelectActiveSidebarNode;
   editSidebarPinDefaultDatabase.value = settingsStore.editorSettings.sidebarPinDefaultDatabase;
-  editSidebarBrowseObjectsOnDatabaseActivation.value = settingsStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation;
   editSidebarAutoExpandOnDatabaseActivation.value = settingsStore.editorSettings.sidebarAutoExpandOnDatabaseActivation;
   editSidebarTableDoubleClickAction.value = settingsStore.editorSettings.sidebarTableDoubleClickAction;
   editOpenTabsRestoreMode.value = settingsStore.editorSettings.openTabsRestoreMode;
@@ -2659,6 +2666,9 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   sidebarActivation: editSidebarActivation,
   sidebarShowPinnedObjects: editSidebarShowPinnedObjects,
   sidebarConnectionOpenAction: editSidebarConnectionOpenAction,
+  sidebarDatabaseNodeOpenAction: editSidebarDatabaseNodeOpenAction,
+  sidebarSchemaNodeOpenAction: editSidebarSchemaNodeOpenAction,
+  sidebarTableGroupOpenAction: editSidebarTableGroupOpenAction,
   sidebarColumnDoubleClickAction: editSidebarColumnDoubleClickAction,
   sidebarObjectDisplay: editSidebarObjectDisplay,
   sidebarSimpleHideIndexes: editSidebarSimpleHideIndexes,
@@ -2667,7 +2677,6 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   sidebarSearchOpenedDatabasesOnly: editSidebarSearchOpenedDatabasesOnly,
   autoSelectActiveSidebarNode: editAutoSelectActiveSidebarNode,
   sidebarPinDefaultDatabase: editSidebarPinDefaultDatabase,
-  sidebarBrowseObjectsOnDatabaseActivation: editSidebarBrowseObjectsOnDatabaseActivation,
   sidebarAutoExpandOnDatabaseActivation: editSidebarAutoExpandOnDatabaseActivation,
   sidebarTableDoubleClickAction: editSidebarTableDoubleClickAction,
   openTabsRestoreMode: editOpenTabsRestoreMode,
@@ -3342,6 +3351,9 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editSidebarActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarActivation;
     editSidebarShowPinnedObjects.value = DEFAULT_EDITOR_SETTINGS.sidebarShowPinnedObjects;
     editSidebarConnectionOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarConnectionOpenAction;
+    editSidebarDatabaseNodeOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarDatabaseNodeOpenAction;
+    editSidebarSchemaNodeOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarSchemaNodeOpenAction;
+    editSidebarTableGroupOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarTableGroupOpenAction;
     editSidebarColumnDoubleClickAction.value = DEFAULT_EDITOR_SETTINGS.sidebarColumnDoubleClickAction;
     editSidebarObjectDisplay.value = DEFAULT_EDITOR_SETTINGS.sidebarObjectDisplay;
     editSidebarSimpleHideIndexes.value = DEFAULT_EDITOR_SETTINGS.sidebarSimpleHideIndexes;
@@ -3350,7 +3362,6 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editSidebarSearchOpenedDatabasesOnly.value = DEFAULT_EDITOR_SETTINGS.sidebarSearchOpenedDatabasesOnly;
     editAutoSelectActiveSidebarNode.value = DEFAULT_EDITOR_SETTINGS.autoSelectActiveSidebarNode;
     editSidebarPinDefaultDatabase.value = DEFAULT_EDITOR_SETTINGS.sidebarPinDefaultDatabase;
-    editSidebarBrowseObjectsOnDatabaseActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarBrowseObjectsOnDatabaseActivation;
     editSidebarAutoExpandOnDatabaseActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarAutoExpandOnDatabaseActivation;
     editSidebarTableDoubleClickAction.value = DEFAULT_EDITOR_SETTINGS.sidebarTableDoubleClickAction;
     editOpenTabsRestoreMode.value = DEFAULT_EDITOR_SETTINGS.openTabsRestoreMode;
@@ -3613,6 +3624,9 @@ function resetAllDefaults() {
   editSidebarActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarActivation;
   editSidebarShowPinnedObjects.value = DEFAULT_EDITOR_SETTINGS.sidebarShowPinnedObjects;
   editSidebarConnectionOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarConnectionOpenAction;
+  editSidebarDatabaseNodeOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarDatabaseNodeOpenAction;
+  editSidebarSchemaNodeOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarSchemaNodeOpenAction;
+  editSidebarTableGroupOpenAction.value = DEFAULT_EDITOR_SETTINGS.sidebarTableGroupOpenAction;
   editSidebarColumnDoubleClickAction.value = DEFAULT_EDITOR_SETTINGS.sidebarColumnDoubleClickAction;
   editSidebarObjectDisplay.value = DEFAULT_EDITOR_SETTINGS.sidebarObjectDisplay;
   editSidebarSimpleHideIndexes.value = DEFAULT_EDITOR_SETTINGS.sidebarSimpleHideIndexes;
@@ -3621,7 +3635,6 @@ function resetAllDefaults() {
   editSidebarSearchOpenedDatabasesOnly.value = DEFAULT_EDITOR_SETTINGS.sidebarSearchOpenedDatabasesOnly;
   editAutoSelectActiveSidebarNode.value = DEFAULT_EDITOR_SETTINGS.autoSelectActiveSidebarNode;
   editSidebarPinDefaultDatabase.value = DEFAULT_EDITOR_SETTINGS.sidebarPinDefaultDatabase;
-  editSidebarBrowseObjectsOnDatabaseActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarBrowseObjectsOnDatabaseActivation;
   editSidebarAutoExpandOnDatabaseActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarAutoExpandOnDatabaseActivation;
   editSidebarTableDoubleClickAction.value = DEFAULT_EDITOR_SETTINGS.sidebarTableDoubleClickAction;
   editOpenTabsRestoreMode.value = DEFAULT_EDITOR_SETTINGS.openTabsRestoreMode;
@@ -10603,6 +10616,9 @@ onUnmounted(() => {
               <SidebarActivationSettings
                 :activation="editSidebarActivation"
                 :connection-open-action="editSidebarConnectionOpenAction"
+                v-model:database-node-action="editSidebarDatabaseNodeOpenAction"
+                v-model:schema-node-action="editSidebarSchemaNodeOpenAction"
+                v-model:table-group-action="editSidebarTableGroupOpenAction"
                 :show-pinned-objects="editSidebarShowPinnedObjects"
                 :column-action="editSidebarColumnDoubleClickAction"
                 @update:activation="setSidebarActivation"
@@ -10612,21 +10628,12 @@ onUnmounted(() => {
               />
               <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
                 <div class="flex items-center gap-2">
-                  <Label for="sidebar-browse-objects-on-database-activation">{{ t("settings.sidebarBrowseObjectsOnDatabaseActivation") }}</Label>
-                  <HelpTooltip :label="t('settings.sidebarBrowseObjectsOnDatabaseActivation')">
-                    {{ t("settings.sidebarBrowseObjectsOnDatabaseActivationDescription") }}
-                  </HelpTooltip>
-                </div>
-                <Switch id="sidebar-browse-objects-on-database-activation" v-model="editSidebarBrowseObjectsOnDatabaseActivation" />
-              </div>
-              <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-                <div class="flex items-center gap-2">
                   <Label for="sidebar-auto-expand-on-database-activation">{{ t("settings.sidebarAutoExpandOnDatabaseActivation") }}</Label>
                   <HelpTooltip :label="t('settings.sidebarAutoExpandOnDatabaseActivation')">
                     {{ t("settings.sidebarAutoExpandOnDatabaseActivationDescription") }}
                   </HelpTooltip>
                 </div>
-                <Switch id="sidebar-auto-expand-on-database-activation" v-model="editSidebarAutoExpandOnDatabaseActivation" :disabled="!editSidebarBrowseObjectsOnDatabaseActivation" />
+                <Switch id="sidebar-auto-expand-on-database-activation" v-model="editSidebarAutoExpandOnDatabaseActivation" :disabled="!canAutoExpandWhenBrowsingObjects" />
               </div>
               <div class="settings-item flex flex-col gap-2 rounded-md border bg-muted/20 px-3 py-2">
                 <div class="flex items-center gap-2">

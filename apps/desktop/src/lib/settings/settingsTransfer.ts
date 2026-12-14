@@ -1,4 +1,5 @@
 import { SIDEBAR_HOVER_DELAY_MIN, SIDEBAR_HOVER_DELAY_MAX } from "@/lib/sidebar/sidebarHoverSettings";
+import { migrateLegacySidebarOpenActions } from "@/lib/sidebar/treeNodeClick";
 import { EDITOR_SETTINGS_DRAFT_KEYS, editorSettingsDraftFromSettings, type EditorSettingsDraftKey, type EditorSettingsImportPatch } from "./editorSettingsDraft";
 import { DEFAULT_TOOLBAR_ITEM_ORDER, normalizePinnedToolbarMenuItems, type ToolbarItemKey } from "./toolbarCustomization";
 import { DEFAULT_CUSTOM_THEME_COLORS, DEFAULT_CUSTOM_THEME_DDL_COLORS, DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, DEFAULT_TOOLBAR_ITEMS, normalizeDesktopSettings, normalizeEditorSettings, isSidebarConnectionIconStyle, type DesktopSettings, type EditorSettings } from "@/stores/settingsStore";
@@ -228,6 +229,9 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "sidebarActivation",
     "sidebarShowPinnedObjects",
     "sidebarConnectionOpenAction",
+    "sidebarDatabaseNodeOpenAction",
+    "sidebarSchemaNodeOpenAction",
+    "sidebarTableGroupOpenAction",
     "sidebarColumnDoubleClickAction",
     "sidebarObjectDisplay",
     "sidebarSimpleHideIndexes",
@@ -236,7 +240,6 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "sidebarSearchOpenedDatabasesOnly",
     "autoSelectActiveSidebarNode",
     "sidebarPinDefaultDatabase",
-    "sidebarBrowseObjectsOnDatabaseActivation",
     "sidebarAutoExpandOnDatabaseActivation",
     "sidebarTableDoubleClickAction",
     "openTabsRestoreMode",
@@ -820,9 +823,7 @@ export function parseSettingsTransferFile(text: string, options: SettingsTransfe
   if (isPlainObject(editor) && !("sidebarTableDoubleClickAction" in editor) && typeof editor.sidebarTableClickNavigation === "boolean") {
     editor.sidebarTableDoubleClickAction = editor.sidebarTableClickNavigation ? "new-tab" : "default";
   }
-  if (isPlainObject(editor) && !("sidebarConnectionOpenAction" in editor) && typeof editor.openQueryOnConnectionOpen === "boolean") {
-    editor.sidebarConnectionOpenAction = editor.openQueryOnConnectionOpen ? "default-query" : "new-query";
-  }
+  if (isPlainObject(editor)) Object.assign(editor, migrateLegacySidebarOpenActions(editor));
 
   const editorObject = isPlainObject(editor) ? editor : {};
   const presentKeys = EDITOR_SETTINGS_DRAFT_KEYS.filter((key) => key in editorObject);

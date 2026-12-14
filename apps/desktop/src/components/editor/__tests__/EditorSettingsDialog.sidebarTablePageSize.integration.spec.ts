@@ -252,6 +252,10 @@ describe("sidebar table page size settings", { timeout: 30_000 }, () => {
     expect(pinnedSwitch).not.toBeNull();
     expect(pinnedSwitch!.getAttribute("data-state")).toBe("unchecked");
     expect(openAction?.textContent).toContain("settings.sidebarConnectionOpenActionNewQuery");
+    expect(host.querySelector("#sidebar-database-node-open-action")?.textContent).toContain("settings.sidebarConnectionOpenActionNewQuery");
+    expect(host.querySelector("#sidebar-schema-node-open-action")?.textContent).toContain("settings.sidebarConnectionOpenActionNewQuery");
+    expect(host.querySelector("#sidebar-table-group-open-action")?.textContent).toContain("settings.sidebarTableGroupOpenActionExpand");
+    expect(host.querySelector("#sidebar-browse-objects-on-database-activation")).toBeNull();
     expect(host.querySelector("#editor-open-query-on-connection")).toBeNull();
 
     pinnedSwitch!.click();

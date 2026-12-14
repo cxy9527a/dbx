@@ -4,16 +4,45 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import type { SidebarActivation, SidebarConnectionOpenAction } from "@/lib/sidebar/treeNodeClick";
+import { normalizeSidebarNodeOpenAction, normalizeSidebarTableGroupOpenAction, type SidebarActivation, type SidebarConnectionOpenAction, type SidebarDatabaseNodeOpenAction, type SidebarTableGroupOpenAction } from "@/lib/sidebar/treeNodeClick";
 
-defineProps<{ activation: SidebarActivation; connectionOpenAction: SidebarConnectionOpenAction; showPinnedObjects: boolean; columnAction: "structure" | "query" }>();
+const props = defineProps<{
+  activation: SidebarActivation;
+  connectionOpenAction: SidebarConnectionOpenAction;
+  databaseNodeAction: SidebarDatabaseNodeOpenAction;
+  schemaNodeAction: SidebarDatabaseNodeOpenAction;
+  tableGroupAction: SidebarTableGroupOpenAction;
+  showPinnedObjects: boolean;
+  columnAction: "structure" | "query";
+}>();
 const emit = defineEmits<{
   "update:activation": [value: SidebarActivation];
   "update:connectionOpenAction": [value: SidebarConnectionOpenAction];
+  "update:databaseNodeAction": [value: SidebarDatabaseNodeOpenAction];
+  "update:schemaNodeAction": [value: SidebarDatabaseNodeOpenAction];
+  "update:tableGroupAction": [value: SidebarTableGroupOpenAction];
   "update:showPinnedObjects": [value: boolean];
   "update:columnAction": [value: "structure" | "query"];
 }>();
 const { t } = useI18n();
+
+const databaseNodeFields = [
+  { field: "databaseNodeAction", id: "sidebar-database-node-open-action" },
+  { field: "schemaNodeAction", id: "sidebar-schema-node-open-action" },
+  { field: "tableGroupAction", id: "sidebar-table-group-open-action" },
+] as const;
+
+function setDatabaseNodeAction(field: (typeof databaseNodeFields)[number]["field"], value: unknown) {
+  if (field === "tableGroupAction") {
+    const action = normalizeSidebarTableGroupOpenAction(value);
+    if (action) emit("update:tableGroupAction", action);
+    return;
+  }
+  const action = normalizeSidebarNodeOpenAction(value);
+  if (!action) return;
+  if (field === "databaseNodeAction") emit("update:databaseNodeAction", action);
+  else emit("update:schemaNodeAction", action);
+}
 </script>
 
 <template>
@@ -50,6 +79,24 @@ const { t } = useI18n();
         </Button>
       </div>
     </div>
+
+    <fieldset class="space-y-2">
+      <legend class="text-sm font-medium">{{ t("settings.sidebarDatabaseNodeOpenActions") }}</legend>
+      <div class="grid gap-2 sm:grid-cols-3">
+        <div v-for="{ field, id } in databaseNodeFields" :key="field" class="min-w-0 space-y-2">
+          <Label :for="id">{{ field === "databaseNodeAction" ? t("settings.sidebarDatabaseNodeOpenAction") : field === "schemaNodeAction" ? t("settings.sidebarSchemaNodeOpenAction") : t("settings.sidebarTableGroupOpenAction") }}</Label>
+          <Select :model-value="props[field]" @update:model-value="(value) => setDatabaseNodeAction(field, value)">
+            <SelectTrigger :id="id" class="w-full"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="default-query">{{ t("settings.sidebarConnectionOpenActionDefaultQuery") }}</SelectItem>
+              <SelectItem value="new-query">{{ t("settings.sidebarConnectionOpenActionNewQuery") }}</SelectItem>
+              <SelectItem value="browse-objects">{{ t("contextMenu.openObjectBrowser") }}</SelectItem>
+              <SelectItem v-if="field === 'tableGroupAction'" value="expand">{{ t("settings.sidebarTableGroupOpenActionExpand") }}</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+    </fieldset>
 
     <div class="space-y-2">
       <Label for="sidebar-connection-open-action">{{ t("settings.sidebarConnectionOpenAction") }}</Label>

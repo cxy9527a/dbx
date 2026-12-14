@@ -4,13 +4,12 @@ import { supportsConnectionQueryActions } from "@/lib/database/databaseFeatureSu
 import type { SqlServerSecurityKind } from "@/lib/database/sqlServerSecurity";
 import { matchesShortcut, type ShortcutLikeEvent } from "@/lib/editor/keyboardShortcuts";
 
-export type TreeNodeRowAction = "open-data" | "open-source" | "open-extension-details" | "open-event-trigger-details" | "open-saved-sql" | "open-object-browser" | "open-object-browser-and-expand" | "open-sqlserver-principal-properties" | "locate-column" | "toggle" | "none";
+export type TreeNodeRowAction = "open-data" | "open-source" | "open-extension-details" | "open-event-trigger-details" | "open-saved-sql" | "open-sqlserver-principal-properties" | "locate-column" | "toggle" | "none";
 export type TreeNodeRowDoubleClickAction =
   | "open-data"
   | "activate-data"
   | "open-database-browser"
   | "open-object-browser"
-  | "open-object-browser-and-expand"
   | "open-source"
   | "open-extension-details"
   | "open-event-trigger-details"
@@ -23,11 +22,53 @@ export type TreeNodeRowDoubleClickAction =
 export type SidebarSelectionCopyAction = "copy-name" | "none";
 export type SidebarActivation = "single" | "double";
 export type SidebarConnectionOpenAction = "default-query" | "new-query";
+export type SidebarDatabaseNodeOpenAction = SidebarConnectionOpenAction | "browse-objects";
+export type SidebarTableGroupOpenAction = SidebarDatabaseNodeOpenAction | "expand";
 
 export function normalizeSidebarConnectionOpenAction(value: unknown, legacyValue?: unknown): SidebarConnectionOpenAction {
   if (value === "default-query" || value === "new-query") return value;
   if (legacyValue === true) return "default-query";
   return "new-query";
+}
+
+export function normalizeSidebarNodeOpenAction(value: unknown): SidebarDatabaseNodeOpenAction | undefined {
+  if (value === "default-query" || value === "new-query" || value === "browse-objects") return value;
+}
+
+export function normalizeSidebarTableGroupOpenAction(value: unknown): SidebarTableGroupOpenAction | undefined {
+  return value === "expand" ? value : normalizeSidebarNodeOpenAction(value);
+}
+
+export type LegacySidebarOpenActionSettings = {
+  openQueryOnConnectionOpen?: unknown;
+  sidebarBrowseObjectsOnDatabaseActivation?: unknown;
+  sidebarOpenDatabaseOnSingleClick?: unknown;
+};
+
+export function migrateLegacySidebarOpenActions(
+  settings: LegacySidebarOpenActionSettings & {
+    sidebarConnectionOpenAction?: unknown;
+    sidebarDatabaseNodeOpenAction?: unknown;
+    sidebarSchemaNodeOpenAction?: unknown;
+    sidebarTableGroupOpenAction?: unknown;
+  },
+): Partial<{
+  sidebarConnectionOpenAction: SidebarConnectionOpenAction;
+  sidebarDatabaseNodeOpenAction: SidebarDatabaseNodeOpenAction;
+  sidebarSchemaNodeOpenAction: SidebarDatabaseNodeOpenAction;
+  sidebarTableGroupOpenAction: SidebarTableGroupOpenAction;
+}> {
+  const browse = typeof settings.sidebarBrowseObjectsOnDatabaseActivation === "boolean" ? settings.sidebarBrowseObjectsOnDatabaseActivation : typeof settings.sidebarOpenDatabaseOnSingleClick === "boolean" ? true : undefined;
+  const hasLegacyQuery = typeof settings.openQueryOnConnectionOpen === "boolean";
+  if (browse === undefined && !hasLegacyQuery) return {};
+  const queryAction = normalizeSidebarConnectionOpenAction(settings.sidebarConnectionOpenAction, settings.openQueryOnConnectionOpen);
+  const nodeAction = browse ? "browse-objects" : queryAction;
+  return {
+    ...(hasLegacyQuery && settings.sidebarConnectionOpenAction === undefined ? { sidebarConnectionOpenAction: queryAction } : {}),
+    ...(settings.sidebarDatabaseNodeOpenAction === undefined ? { sidebarDatabaseNodeOpenAction: nodeAction } : {}),
+    ...(settings.sidebarSchemaNodeOpenAction === undefined ? { sidebarSchemaNodeOpenAction: nodeAction } : {}),
+    ...(browse !== undefined && settings.sidebarTableGroupOpenAction === undefined ? { sidebarTableGroupOpenAction: browse ? "browse-objects" : "expand" } : {}),
+  };
 }
 
 /**
@@ -117,12 +158,7 @@ export function isRepeatableNavigationTreeNode(type: TreeNodeType): boolean {
 export function shouldActivateTreeNodeOnSingleClick(type: TreeNodeType, activation: SidebarActivation = "single"): boolean {
   return activation !== "double" || isDirectNavigationTreeNode(type);
 }
-const databaseActivationNodeTypes = new Set<TreeNodeType>(["database", "schema", "mongo-db"]);
-
-export function shouldBrowseObjectsOnDatabaseActivation(type: TreeNodeType, enabled: boolean): boolean {
-  return enabled && databaseActivationNodeTypes.has(type);
-}
-const queryOnActivationNodeTypes = new Set<TreeNodeType>(["connection", "database", "schema", "mongo-db"]);
+const queryOnActivationNodeTypes = new Set<TreeNodeType>(["connection", "database", "schema", "mongo-db", "group-tables"]);
 
 /**
  * Whether activating this row should open (or focus) the connection's query
@@ -256,12 +292,9 @@ export function sqlServerSecurityPrincipalKind(type: TreeNodeType): SqlServerSec
   if (type === "sqlserver-role") return "role";
 }
 
-export function treeNodeRowAction(type: TreeNodeType, canExpand: boolean, activation: SidebarActivation = "single", dbType?: DatabaseType, browseObjectsOnDatabaseActivation = false, canOpenObjectBrowser = false, autoExpandOnDatabaseActivation = true): TreeNodeRowAction {
+export function treeNodeRowAction(type: TreeNodeType, canExpand: boolean, activation: SidebarActivation = "single", dbType?: DatabaseType): TreeNodeRowAction {
   if (!shouldActivateTreeNodeOnSingleClick(type, activation)) return "none";
   if (sqlServerSecurityPrincipalKind(type)) return "open-sqlserver-principal-properties";
-  if (canOpenObjectBrowser && shouldBrowseObjectsOnDatabaseActivation(type, browseObjectsOnDatabaseActivation)) {
-    return canExpand && autoExpandOnDatabaseActivation ? "open-object-browser-and-expand" : "open-object-browser";
-  }
   if (type === "extension") return "open-extension-details";
   if (type === "event-trigger") return "open-event-trigger-details";
   if (savedSqlNodeTypes.has(type)) return "open-saved-sql";
@@ -284,16 +317,7 @@ export function shouldRunTreeNodeRowAction(action: TreeNodeRowAction, clickDetai
   return action !== "none" && clickDetail <= 1;
 }
 
-export function treeNodeRowDoubleClickAction(
-  type: TreeNodeType,
-  canOpenObjectBrowser: boolean,
-  activation: SidebarActivation = "single",
-  canExpand = false,
-  dbType?: DatabaseType,
-  canOpenDatabaseBrowser = false,
-  browseObjectsOnDatabaseActivation = false,
-  autoExpandOnDatabaseActivation = true,
-): TreeNodeRowDoubleClickAction {
+export function treeNodeRowDoubleClickAction(type: TreeNodeType, canOpenObjectBrowser: boolean, activation: SidebarActivation = "single", canExpand = false, dbType?: DatabaseType, canOpenDatabaseBrowser = false): TreeNodeRowDoubleClickAction {
   // Single-click activation already handles the first click in a dblclick
   // sequence. Most rows have no trailing action, while field/index rows have
   // an explicit structure-editor action in either activation mode.
@@ -307,9 +331,6 @@ export function treeNodeRowDoubleClickAction(
   if (type === "column" || type === "index") return "open-structure-editor";
   if (activation === "double") {
     if (sqlServerSecurityPrincipalKind(type)) return "open-sqlserver-principal-properties";
-    if (canOpenObjectBrowser && shouldBrowseObjectsOnDatabaseActivation(type, browseObjectsOnDatabaseActivation)) {
-      return canExpand && autoExpandOnDatabaseActivation ? "open-object-browser-and-expand" : "open-object-browser";
-    }
     if (canOpenObjectBrowser && type === "object-browser") return "open-object-browser";
     if (type === "extension") return "open-extension-details";
     if (type === "event-trigger") return "open-event-trigger-details";
