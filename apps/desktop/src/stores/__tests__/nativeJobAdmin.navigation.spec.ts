@@ -5,7 +5,7 @@ import { activeTabSidebarTarget, expandSidebarLocatePath, findNodePathForTarget 
 import { serializeOpenTabs, restoreOpenTabsPayload } from "@/lib/app/openTabsPersistence";
 import { filterSidebarTree } from "@/lib/sidebar/sidebarSearchTree";
 import { sidebarTreeDisplayLabel } from "@/lib/sidebar/sidebarTreeLabel";
-import { treeNodeRowAction } from "@/lib/sidebar/treeNodeClick";
+import { treeNodeRowAction, treeNodeRowDoubleClickAction } from "@/lib/sidebar/treeNodeClick";
 import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
 
 const mocks = vi.hoisted(() => ({
@@ -97,7 +97,9 @@ describe("native Job navigation through the real stores", () => {
     expect(queries.tabs).toHaveLength(1);
     expect(queries.tabs[0]?.nativeJobAdmin).toEqual({ kind: "legacy", jobId: "900719925474099312345" });
     expect(activeTabSidebarTarget(queries.tabs[0])).toEqual({ type: "management", connectionId: "c", nodeType: "database-job-admin" });
-    expect(treeNodeRowAction("database-job-admin", false, "double", "oracle")).toBe("toggle");
+    expect(treeNodeRowAction("database-job-admin", false, "single", "oracle")).toBe("toggle");
+    expect(treeNodeRowAction("database-job-admin", false, "double", "oracle")).toBe("none");
+    expect(treeNodeRowDoubleClickAction("database-job-admin", false, "double", false, "oracle")).toBe("toggle");
   }, 30_000);
   it("keeps the existing Dameng tab entry and does not create a second parallel page", async () => {
     const { queries } = await stores("dameng");

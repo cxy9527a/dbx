@@ -776,9 +776,15 @@ export function buildSimpleObjectTreeNodes({ nodeId, connectionId, database, sch
       continue;
     }
 
-    const exactIdentifier = schemaIndex || postgresSequence || databaseType === "sqlserver";
+    // The simple (non-grouped) display must preserve table identifiers for the
+    // same reason the grouped one does: ` orders` and `orders` are two tables,
+    // and folding them here drops one node and points the survivor at the wrong
+    // table. SQL Server keeps exact identifiers for every object kind because
+    // its catalog names may carry meaningful surrounding characters.
+    const exactTableIdentifier = isTableLikeObjectKind(objectType);
+    const exactIdentifier = schemaIndex || postgresSequence || exactTableIdentifier || databaseType === "sqlserver";
     const name = exactIdentifier ? obj.name : normalizeDatabaseObjectName(obj.name);
-    if (!name) continue;
+    if (!name.trim()) continue;
 
     const childSchema = exactIdentifier ? (obj.schema ?? schema) : obj.schema ? normalizeDatabaseObjectName(obj.schema) : schema;
     const signature = obj.signature?.trim() || "";
@@ -801,6 +807,7 @@ export function buildSimpleObjectTreeNodes({ nodeId, connectionId, database, sch
       valid: obj.valid,
       parentSchema: obj.parent_schema,
       parentName: obj.parent_name,
+      preserveIdentifier: exactTableIdentifier,
     });
     if (objectType === "TABLE") {
       tableEntries.push(entry);
