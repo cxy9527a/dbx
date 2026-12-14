@@ -331,6 +331,11 @@ pub struct TableStructureSqlOptions {
     /// `StructureDialect::Mysql` so that DDL is generated with MySQL syntax.
     #[serde(default)]
     pub is_gaussdb_m_mode: bool,
+    /// Connection-reported identifier quote (for example `` "`" `` on KingbaseES,
+    /// GaussDB, or openGauss in MySQL compatibility mode, where `"` is parsed as
+    /// a string literal). Omitted or `None` preserves the dialect's static quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_quote: Option<String>,
     /// Optional constraint name for a **newly created** primary key. Empty or
     /// `None` keeps the anonymous `PRIMARY KEY (...)` form and lets the server
     /// auto-name the constraint. Only applied when the draft adds a primary key
@@ -545,6 +550,8 @@ pub struct TablePartitionSqlOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     /// The edited table; also the default parent of every operation.
     pub table_name: String,
@@ -691,6 +698,8 @@ pub struct TableOwnerChangeSqlOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_type: Option<DatabaseType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     pub table_name: String,
     #[serde(default)]
@@ -714,6 +723,8 @@ pub struct SingleColumnAlterSqlOptions {
     pub database_type: Option<DatabaseType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_quote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     pub table_name: String,

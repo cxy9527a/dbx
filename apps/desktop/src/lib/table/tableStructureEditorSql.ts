@@ -217,6 +217,9 @@ export interface BuildTableStructureChangeSqlOptions {
   /** When true, the connection is GaussDB M-mode which uses MySQL-compatible
    * SQL dialect with backtick quoting. */
   isGaussdbMMode?: boolean;
+  /** Connection-reported identifier quote (e.g. `` "`" `` for KingbaseES /
+   * GaussDB / openGauss in MySQL compatibility mode). */
+  identifierQuote?: string;
   /** Optional constraint name for a newly created primary key. Empty or
    * omitted keeps the anonymous `PRIMARY KEY (...)` form and lets the server
    * auto-name the constraint. Ignored when the draft only replaces an
@@ -303,6 +306,7 @@ export interface TablePartitionOperation {
 export interface TablePartitionSqlOptions {
   databaseType?: DatabaseType;
   driverProfile?: string | null;
+  identifierQuote?: string;
   schema?: string;
   tableName: string;
   operations: TablePartitionOperation[];
@@ -325,6 +329,7 @@ export interface BuildCreatePartitionedTableSqlOptions {
 
 export interface BuildTableOwnerChangeSqlOptions {
   databaseType?: DatabaseType;
+  identifierQuote?: string;
   schema?: string;
   tableName: string;
   owner: string;
@@ -338,6 +343,7 @@ export interface SqliteTableStructureChangePreview extends TableStructureChangeS
 export interface BuildSingleColumnAlterSqlOptions {
   databaseType?: DatabaseType;
   driverProfile?: string | null;
+  identifierQuote?: string;
   schema?: string;
   tableName: string;
   column: EditableStructureColumn;
