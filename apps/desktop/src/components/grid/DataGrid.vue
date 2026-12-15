@@ -377,7 +377,7 @@ import {
 } from "@/lib/dataGrid/dataGridContextMenu";
 import { clearAllColumnHighlights, clearColumnHighlight, computeColumnHighlightMatchKeys, hasColumnHighlight, isColumnDuplicateHighlightActive, isColumnNullHighlightActive, setColumnDuplicateHighlight, setColumnNullHighlight, type ColumnHighlightRule } from "@/lib/dataGrid/dataGridColumnHighlight";
 import { domCellShowsColumnColor, isDataGridNotNullColumn, resolveDataGridColumnColorFills } from "@/lib/dataGrid/dataGridColumnColor";
-import { buildColumnForeignKeyMap, combineForeignKeyConditions, foreignKeyAssociationCells, foreignKeyNavigationTarget, foreignKeySourceColumnName, type ForeignKeyAssociation } from "@/lib/dataGrid/dataGridForeignKeyNavigation";
+import { buildColumnForeignKeyMap, combineForeignKeyConditions, foreignKeyAssociationCells, foreignKeyNavigationSourceColumns, foreignKeyNavigationTarget, foreignKeySourceColumnName, type ForeignKeyAssociation } from "@/lib/dataGrid/dataGridForeignKeyNavigation";
 import {
   collectForeignKeyDisplayValues,
   createForeignKeyDisplayRequestCoordinator,
@@ -15689,13 +15689,21 @@ watch(
 // ---- 外键单元格跳转 ----
 const columnForeignKeyMap = computed(() => buildColumnForeignKeyMap(foreignKeys.value));
 const foreignKeyNavigationEnabled = computed(() => !!props.connectionId && !!props.tableMeta?.tableName && tableMetadataCapabilities.value.foreignKeys);
+const resolvedForeignKeySourceColumns = computed(() =>
+  foreignKeyNavigationSourceColumns({
+    sourceColumns: props.sourceColumns,
+    displaySourceColumns: props.queryDisplaySourceColumns,
+    resultColumnCount: props.result.columns.length,
+    tableMeta: props.tableMeta,
+  }),
+);
 
 function cellForeignKeyAssociation(actualColIdx: number): ForeignKeyAssociation | null {
   if (!foreignKeyNavigationEnabled.value) return null;
   const columnName = foreignKeySourceColumnName({
     context: props.context,
     resultColumns: props.result.columns,
-    sourceColumns: props.sourceColumns,
+    sourceColumns: resolvedForeignKeySourceColumns.value,
     columnIndex: actualColIdx,
   });
   if (!columnName) return null;
@@ -15848,7 +15856,7 @@ function canvasCellForeignKey(rowIndex: number, actualColIdx: number): ForeignKe
     association,
     context: props.context,
     resultColumns: props.result.columns,
-    sourceColumns: props.sourceColumns,
+    sourceColumns: resolvedForeignKeySourceColumns.value,
     row: item.data,
   });
   return cells ? association.foreignKey : null;
@@ -15873,7 +15881,7 @@ async function foreignKeyReferenceTarget(rowIndex: number, actualColIdx: number)
     association,
     context: props.context,
     resultColumns: props.result.columns,
-    sourceColumns: props.sourceColumns,
+    sourceColumns: resolvedForeignKeySourceColumns.value,
     row: item.data,
   });
   if (!cells) return null;
