@@ -96,6 +96,7 @@ const DATABASE_TYPE_OBJECTS = new Map<DatabaseType, SidebarObjectKind[]>([
   ["dameng", DAMENG_OBJECTS],
   ["oceanbase-oracle", OCEANBASE_ORACLE_OBJECTS],
   ["xugu", XUGU_OBJECTS],
+  ["sundb", [...ROUTINE_OBJECTS, "SEQUENCE"]],
   ["firebird", FIREBIRD_OBJECTS],
   ["mysql", MYSQL_OBJECTS],
   ["sqlserver", ROUTINE_OBJECTS],

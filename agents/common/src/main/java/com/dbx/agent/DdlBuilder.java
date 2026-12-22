@@ -103,14 +103,51 @@ public final class DdlBuilder {
         String tableComment,
         boolean defaultBeforeNotNull
     ) {
-        return buildTableDdl(schema, table, columns, indexes, foreignKeys, checkConstraints, useBacktick,
-            includeColumnComments, tableComment, defaultBeforeNotNull, null);
+        return buildTableDdl(
+            schema, table, columns, indexes, foreignKeys, checkConstraints,
+            useBacktick, includeColumnComments, tableComment, defaultBeforeNotNull, false, null
+        );
+    }
+
+    public static String buildTableDdl(
+        String schema,
+        String table,
+        List<ColumnInfo> columns,
+        List<IndexInfo> indexes,
+        List<ForeignKeyInfo> foreignKeys,
+        List<CheckConstraintInfo> checkConstraints,
+        boolean useBacktick,
+        boolean includeColumnComments,
+        String tableComment,
+        boolean defaultBeforeNotNull,
+        boolean inlineComments
+    ) {
+        return buildTableDdl(schema, table, columns, indexes, foreignKeys, checkConstraints,
+            useBacktick, includeColumnComments, tableComment, defaultBeforeNotNull, inlineComments, null);
     }
 
     public static String buildTableDdl(
         String schema, String table, List<ColumnInfo> columns, List<IndexInfo> indexes,
         List<ForeignKeyInfo> foreignKeys, List<CheckConstraintInfo> checkConstraints,
         boolean useBacktick, boolean includeColumnComments, String tableComment, boolean defaultBeforeNotNull,
+        String primaryKeyDefinition
+    ) {
+        return buildTableDdl(schema, table, columns, indexes, foreignKeys, checkConstraints,
+            useBacktick, includeColumnComments, tableComment, defaultBeforeNotNull, false, primaryKeyDefinition);
+    }
+
+    public static String buildTableDdl(
+        String schema,
+        String table,
+        List<ColumnInfo> columns,
+        List<IndexInfo> indexes,
+        List<ForeignKeyInfo> foreignKeys,
+        List<CheckConstraintInfo> checkConstraints,
+        boolean useBacktick,
+        boolean includeColumnComments,
+        String tableComment,
+        boolean defaultBeforeNotNull,
+        boolean inlineComments,
         String primaryKeyDefinition
     ) {
         String tableRef = qualifiedName(schema, table, useBacktick);
@@ -135,6 +172,11 @@ public final class DdlBuilder {
             }
             if (!column.getIs_nullable() && defaultBeforeNotNull) {
                 line.append(" NOT NULL");
+            }
+            if (inlineComments && includeColumnComments && notBlank(column.getComment())) {
+                line.append(" COMMENT '");
+                line.append(sqlStringBody(column.getComment()));
+                line.append("'");
             }
             columnLines.add(line.toString());
         }
@@ -194,9 +236,15 @@ public final class DdlBuilder {
         ddl.append(tableRef);
         ddl.append(" (\n");
         ddl.append(join(columnLines, ",\n"));
-        ddl.append("\n);\n");
+        ddl.append("\n)");
+        if (inlineComments && notBlank(tableComment)) {
+            ddl.append(" COMMENT='");
+            ddl.append(sqlStringBody(tableComment));
+            ddl.append("'");
+        }
+        ddl.append(";\n");
 
-        if (notBlank(tableComment)) {
+        if (!inlineComments && notBlank(tableComment)) {
             ddl.append("\nCOMMENT ON TABLE ");
             ddl.append(tableRef);
             ddl.append(" IS '");
@@ -204,7 +252,7 @@ public final class DdlBuilder {
             ddl.append("';");
         }
 
-        if (includeColumnComments) {
+        if (!inlineComments && includeColumnComments) {
             for (ColumnInfo column : columns) {
                 if (!notBlank(column.getComment())) {
                     continue;
@@ -268,7 +316,7 @@ public final class DdlBuilder {
             ddl.append(")");
             ddl.append(filter);
             ddl.append(";");
-            if (notBlank(index.getComment())) {
+            if (!inlineComments && notBlank(index.getComment())) {
                 ddl.append("\nCOMMENT ON INDEX ");
                 if (notBlank(schema)) {
                     ddl.append(quoteIdent(schema, useBacktick));

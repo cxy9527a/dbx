@@ -3,7 +3,6 @@ import { useI18n } from "vue-i18n";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import { normalizeSidebarNodeOpenAction, normalizeSidebarTableGroupOpenAction, type SidebarActivation, type SidebarConnectionOpenAction, type SidebarDatabaseNodeOpenAction, type SidebarTableGroupOpenAction } from "@/lib/sidebar/treeNodeClick";
 
 const props = defineProps<{
@@ -12,7 +11,6 @@ const props = defineProps<{
   databaseNodeAction: SidebarDatabaseNodeOpenAction;
   schemaNodeAction: SidebarDatabaseNodeOpenAction;
   tableGroupAction: SidebarTableGroupOpenAction;
-  showPinnedObjects: boolean;
   columnAction: "structure" | "query";
 }>();
 const emit = defineEmits<{
@@ -21,7 +19,6 @@ const emit = defineEmits<{
   "update:databaseNodeAction": [value: SidebarDatabaseNodeOpenAction];
   "update:schemaNodeAction": [value: SidebarDatabaseNodeOpenAction];
   "update:tableGroupAction": [value: SidebarTableGroupOpenAction];
-  "update:showPinnedObjects": [value: boolean];
   "update:columnAction": [value: "structure" | "query"];
 }>();
 const { t } = useI18n();
@@ -47,13 +44,6 @@ function setDatabaseNodeAction(field: (typeof databaseNodeFields)[number]["field
 
 <template>
   <div class="space-y-5">
-    <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-      <div class="flex items-center gap-2">
-        <Label for="sidebar-show-pinned-objects">{{ t("settings.sidebarShowPinnedObjects") }}</Label>
-      </div>
-      <Switch id="sidebar-show-pinned-objects" :model-value="showPinnedObjects" @update:model-value="(value) => emit('update:showPinnedObjects', Boolean(value))" />
-    </div>
-
     <div class="space-y-2">
       <Label>{{ t("settings.sidebarActivation") }}</Label>
       <div class="grid grid-cols-2 gap-2">
