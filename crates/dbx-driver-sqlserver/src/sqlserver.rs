@@ -3652,8 +3652,8 @@ fn sqlserver_visible_object_predicate() -> &'static str {
 }
 
 fn sqlserver_hidden_schema_names() -> &'static [&'static str] {
+    // The built-in guest schema can hold user objects.
     &[
-        "guest",
         "INFORMATION_SCHEMA",
         "sys",
         "db_owner",
