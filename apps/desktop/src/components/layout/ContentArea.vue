@@ -188,6 +188,7 @@ const QueryChart = defineAsyncComponent(() => import("@/components/chart/QueryCh
 const GraphResultView = defineAsyncComponent(() => import("@/components/graph/GraphResultView.vue"));
 import { useQueryStore } from "@/stores/queryStore";
 import { useSqlcmdPreview } from "@/composables/useSqlcmdPreview";
+import { planMaxComputeQueryExports } from "@/lib/sql/contextMenuExportSql";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useProductionSafetyStore } from "@/stores/productionSafetyStore";
 import type { ContentAreaSurfaceEmits, ContentAreaSurfaceProps } from "@/components/layout/querySurfaces";
@@ -221,7 +222,7 @@ import { tableMetaForDataTab } from "@/lib/table/tableDataTabMeta";
 import { dataTabExecutionDatabase } from "@/lib/table/dataTabExecutionDatabase";
 import { formatShortcut } from "@/lib/editor/shortcutRegistry";
 import type { CodeMirrorSqlDialectName } from "@/lib/editor/codemirrorSqlDialect";
-import { codeMirrorSqlDialect, codeMirrorSqlDialectForConnection, effectiveDatabaseTypeForConnection, kingbaseSqlDatabaseType } from "@/lib/database/jdbcDialect";
+import { codeMirrorSqlDialect, codeMirrorSqlDialectForConnection, effectiveDatabaseTypeForConnection, isMaxComputeJdbcConnection, kingbaseSqlDatabaseType } from "@/lib/database/jdbcDialect";
 import { supportsTableImport } from "@/lib/database/databaseFeatureSupport";
 import { chartableColumnIndexes } from "@/lib/dataGrid/chartData";
 import { elasticsearchJsonResponseForResult } from "@/lib/elasticsearch/elasticsearchJsonResponse";
@@ -891,6 +892,7 @@ async function exportSelectedResultSheets(items: ResultSetItem[], allRows: boole
         throw new Error(t("grid.exportDatabaseRowLimit", { limit: settings.exportRowLimit }));
       }
       if (allRows && item.incomplete) {
+        if (item.result.sourceStatementAmbiguous) throw new Error(t("grid.resultSourceAmbiguous"));
         sheet.readFullResult = queryStore.captureTabResultForExport(tabId, item.result);
         if (!sheet.readFullResult) throw new Error(t("tabs.batchExportUnavailable", { name: sheetName }));
       }
@@ -2449,7 +2451,10 @@ function unfoldAll(): boolean {
 async function handleExportQuery(payload: { sql: string; format: "csv" | "xlsx" | "txt"; columnComments?: (string | null)[]; statements?: string[] }) {
   const tab = props.activeTab;
   if (!tab || tab.mode !== "query") return;
-  if (payload.statements && payload.statements.length > 1) {
+  const statements = payload.statements?.length ? payload.statements : [payload.sql];
+  const queries = isMaxComputeJdbcConnection(connectionStore.getConfig(tab.connectionId)) ? planMaxComputeQueryExports(statements) : statements.map((sql) => ({ sql, setupSql: undefined }));
+  if (queries.length === 0) return;
+  if (queries.length > 1) {
     // One file per selected statement; every export goes through the same tracker as a single-query export.
     let directory = "";
     if (isTauriRuntime()) {
@@ -2457,8 +2462,8 @@ async function handleExportQuery(payload: { sql: string; format: "csv" | "xlsx" 
       if (!picked) return;
       directory = picked;
     }
-    const fileNames = multiQueryExportFileNames(payload.statements.length, payload.format);
-    for (const [index, statement] of payload.statements.entries()) await queryStore.exportQuerySqlDirect(tab.id, statement, payload.format, joinExportPath(directory, fileNames[index]!));
+    const fileNames = multiQueryExportFileNames(queries.length, payload.format);
+    for (const [index, query] of queries.entries()) await queryStore.exportQuerySqlDirect(tab.id, query.sql, payload.format, joinExportPath(directory, fileNames[index]!), undefined, query.setupSql);
     return;
   }
   let filePath = `query-result.${payload.format}`;
@@ -2472,7 +2477,7 @@ async function handleExportQuery(payload: { sql: string; format: "csv" | "xlsx" 
     if (!picked) return;
     filePath = picked;
   }
-  await queryStore.exportQuerySqlDirect(tab.id, payload.sql, payload.format, filePath, payload.columnComments);
+  await queryStore.exportQuerySqlDirect(tab.id, queries[0]!.sql, payload.format, filePath, payload.columnComments, queries[0]!.setupSql);
 }
 
 function pasteClipboardAsSqlInCondition() {
