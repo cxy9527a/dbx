@@ -19,6 +19,7 @@ const offline = "OLE DB provider for linked server 'West Hub' reported: connecti
 
 const api = vi.hoisted(() => ({
   listDatabases: vi.fn(),
+  listSqlServerSidebarDatabases: vi.fn(),
   listSqlServerLinkedServers: vi.fn(),
   listSqlServerLinkedServerCatalogs: vi.fn(),
   listSqlServerLinkedServerSchemas: vi.fn(),
@@ -60,6 +61,7 @@ describe("SQL Server linked directory", () => {
     localStorage.clear();
     setActivePinia(createPinia());
     api.listDatabases.mockResolvedValue([{ name: "Accounting", comment: null }]);
+    api.listSqlServerSidebarDatabases.mockResolvedValue(null);
     api.listSqlServerLinkedServers.mockResolvedValue([server]);
     api.listObjects.mockResolvedValue([]);
     api.loadSchemaCache.mockResolvedValue(null);
