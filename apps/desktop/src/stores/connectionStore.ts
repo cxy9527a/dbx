@@ -172,8 +172,6 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import { useSavedSqlStore } from "@/stores/savedSqlStore";
 import { decorateDatabaseSavedSqlTreeNodes, indexSavedSqlFilesByDatabase, stripDatabaseSavedSqlTreeNodes, supportsDatabaseSavedSqlTree, withDatabaseSavedSqlRoot } from "@/lib/savedSql/savedSqlDatabaseTree";
 import { encodeSqlServerLinkedSchema, hasLinkedDirectoryError, isSqlServerLinkedDirectory, parseSqlServerLinkedSchema, sqlServerLinkedDirectoryFailure } from "@/lib/database/sqlServerLinkedServers";
-import type { SoqlCompletionField, SoqlCompletionObject } from "@/lib/soql/soqlCompletion";
-import type { SalesforceCurrentUser } from "@/types/salesforce";
 import { isMongoLegacyDriverProfile } from "@/lib/mongo/mongoCapabilities";
 import { mongoCollectionKindFromNode, toMongoCollectionKind, visibleMongoCollections } from "@/lib/sidebar/mongoCollectionMutation";
 import { kvRootNodeLabel } from "@/lib/kv/kvRootPresentation";
