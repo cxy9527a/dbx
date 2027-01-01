@@ -26,7 +26,7 @@ use crate::agent_connection::{
     pick_legacy_postgres_like_database, should_retry_mongo_with_legacy_driver, trino_like_jdbc_connection_string,
     with_zookeeper_endpoint_routes, zookeeper_connection_endpoints, zookeeper_endpoint_address, AgentSessionRole,
 };
-use crate::agent_manager::{AgentManager, JavaRuntimeMode, DEFAULT_JRE_KEY};
+use crate::agent_manager::{AgentManager, DEFAULT_JRE_KEY};
 use crate::agent_recovery::{RecoveryDecision, RecoveryPolicy, RecoveryScope};
 use crate::agent_runtime::{SharedConnectionOpenError, SharedConnectionOpenErrorKind};
 use crate::database_capabilities;
@@ -45,6 +45,7 @@ use crate::models::connection::{
 use crate::models::observability::{cap_observation_text, KIND_CONNECTION_OPENED, KIND_CONNECTION_OPEN_FAILED};
 use crate::mongo_oidc::MongoOidcBrowserOpener;
 use crate::nacos::config::{NACOS_CONSOLE_SESSION_PASSWORD, NACOS_PRIMARY_SESSION_PASSWORD};
+#[cfg(feature = "duckdb-sidecar")]
 use crate::path_utils::expand_tilde;
 use crate::plugins::{
     PluginConnectionActionResult, PluginConnectionHandle, PluginDriverSession, PluginHost, PluginRegistry,
@@ -361,6 +362,7 @@ enum ConnectionDatabaseInfoSource {
         session: Arc<PluginDriverSession>,
     },
     NativeMysql(db::mysql::MySqlPool),
+    NativeSqlite(db::sqlite::SqliteHandle),
     NativeGaussdbDws(deadpool_postgres::Pool),
     NativePostgres(deadpool_postgres::Pool),
     NativeSqlServer(Arc<tokio::sync::Mutex<db::sqlserver::SqlServerClient>>),
@@ -1742,7 +1744,7 @@ fn metadata_pool_database<'a>(
     // Native MySQL metadata names its target in the query. Reuse the database
     // list pool across catalogs, but keep explicit sessions on their own pools.
     if client_session_id.is_none_or(|id| id.trim().is_empty())
-        && config.is_some_and(crate::schema::is_native_mysql_browser_config)
+        && config.is_some_and(crate::schema::mysql_browser_can_share_database_list_pool)
     {
         return None;
     }
@@ -2422,7 +2424,8 @@ impl AppState {
             let configs = self.configs.read().await;
             configs.get(connection_id).cloned()
         }?;
-        let pool_database = metadata_pool_database(Some(&config), database, client_session_id);
+        let pool_database =
+            self.routed_metadata_database(Some(&config), connection_id, database, client_session_id).await;
         let mut base_pool_keys =
             vec![base_pool_key_for_config(Some(&config), connection_id, pool_database, None, false)];
         // A native MySQL workload may already have opened just the target
@@ -3164,8 +3167,7 @@ impl AppState {
             return Ok(PluginRuntimeEnv::default());
         }
         let state = self.agent_manager.load_state();
-        if state.java_runtime.mode == JavaRuntimeMode::Managed && !self.agent_manager.is_jre_installed(DEFAULT_JRE_KEY)
-        {
+        let Some(java) = self.agent_manager.resolve_java_runtime_with_managed_fallback(&state, DEFAULT_JRE_KEY)? else {
             // The wrapper falls back to JAVA_HOME / PATH. Do NOT gate this on a
             // version check here: the runtime env is built before the plugin
             // executable is known, and non-Java plugin drivers (including the
@@ -3173,8 +3175,7 @@ impl AppState {
             // Java-21 plugin dying under an older JVM is explained reactively
             // via the stderr UnsupportedClassVersionError hint.
             return Ok(PluginRuntimeEnv::default());
-        }
-        let java = self.agent_manager.resolve_java_runtime(&state, DEFAULT_JRE_KEY)?;
+        };
         Ok(PluginRuntimeEnv::default().with_var("DBX_JAVA_BIN", java.to_string_lossy().to_string()))
     }
 
@@ -3978,6 +3979,28 @@ impl AppState {
         .await
     }
 
+    pub(crate) async fn mysql_admin_pool(&self, connection_id: &str) -> bool {
+        matches!(self.connections.read().await.get(connection_id), Some(PoolKind::Mysql(pool, _)) if pool.admin_only())
+    }
+
+    async fn routed_metadata_database<'a>(
+        &self,
+        config: Option<&ConnectionConfig>,
+        connection_id: &str,
+        database: Option<&'a str>,
+        client_session_id: Option<&str>,
+    ) -> Option<&'a str> {
+        let selected = metadata_pool_database(config, database, client_session_id);
+        if selected.is_none()
+            && database.is_some_and(|name| !name.is_empty())
+            && config.is_some_and(|c| c.db_type == DatabaseType::Mysql && c.mysql_connection_limit == 0)
+            && self.mysql_admin_pool(connection_id).await
+        {
+            return database;
+        }
+        selected
+    }
+
     pub(crate) async fn get_or_create_metadata_pool_for_session(
         &self,
         connection_id: &str,
@@ -3988,7 +4011,8 @@ impl AppState {
             let configs = self.configs.read().await;
             configs.get(connection_id).cloned()
         };
-        let pool_database = metadata_pool_database(config.as_ref(), database, client_session_id);
+        let pool_database =
+            self.routed_metadata_database(config.as_ref(), connection_id, database, client_session_id).await;
         self.get_or_create_pool_for_session_inner(
             connection_id,
             pool_database,
@@ -4336,10 +4360,11 @@ impl AppState {
     /// A bounded table read validates the physical connection on checkout in
     /// execute_multi_mysql. A separate probe can strand the only idle socket
     /// in the async recycler just as the real checkout starts.
-    pub(crate) async fn mysql_table_read_pool(&self, connection_id: &str) -> Result<String, String> {
+    pub(crate) async fn mysql_table_read_pool(&self, connection_id: &str, database: &str) -> Result<String, String> {
+        let database = if self.mysql_admin_pool(connection_id).await { Some(database) } else { None };
         self.get_or_create_pool_for_session_inner_with_receipt(
             connection_id,
-            None,
+            database,
             None,
             None,
             AgentSessionRole::Workload,
@@ -4602,30 +4627,7 @@ impl AppState {
                     let worker = self.connect_sqlite_worker_with_transport(connection_id, &db_config, &transport_stamp).await?;
                     PoolKind::Sqlite(db::sqlite::SqliteHandle::from_worker(worker))
                 } else {
-                    let sqlite_path = expand_tilde(&db_config.host);
-                    db::sqlite::validate_persistent_attachments(
-                        &sqlite_path,
-                        &db_config.password,
-                        !db_config.attached_databases.is_empty(),
-                    )?;
-                    let extensions =
-                        db::sqlite::sqlite_extension_specs_from_url_params(db_config.url_params.as_deref())
-                            .into_iter()
-                            .map(|mut extension| {
-                                extension.path = expand_tilde(&extension.path);
-                                extension
-                            })
-                            .collect();
-                    let pool = db::sqlite::connect_path_with_cipher_key_and_extensions(
-                        &sqlite_path,
-                        &db_config.password,
-                        extensions,
-                    )
-                    .await?;
-                    for attached in &db_config.attached_databases {
-                        db::sqlite::attach_database(&pool, &attached.name, &expand_tilde(&attached.path))?;
-                    }
-                    PoolKind::Sqlite(pool)
+                    PoolKind::Sqlite(db::sqlite::connect_local(&db_config).await?)
                 }
             }
             DatabaseType::Rqlite => {
@@ -7260,7 +7262,7 @@ impl AppState {
         };
         let catalog = catalog.map(str::trim).filter(|value| !value.is_empty());
         let pool_database = if session_role == AgentSessionRole::Metadata {
-            metadata_pool_database(config.as_ref(), database, client_session_id)
+            self.routed_metadata_database(config.as_ref(), connection_id, database, client_session_id).await
         } else {
             database
         };
@@ -7433,7 +7435,8 @@ impl AppState {
             let configs = self.configs.read().await;
             configs.get(connection_id).cloned()
         };
-        let pool_database = metadata_pool_database(config.as_ref(), database, client_session_id);
+        let pool_database =
+            self.routed_metadata_database(config.as_ref(), connection_id, database, client_session_id).await;
         let base_pool_key = base_pool_key_for_config(config.as_ref(), connection_id, pool_database, None, false);
         let pool_key =
             pool_key_for_session_role(config.as_ref(), base_pool_key, client_session_id, AgentSessionRole::Metadata);
@@ -7452,7 +7455,8 @@ impl AppState {
             let configs = self.configs.read().await;
             configs.get(connection_id).cloned()
         };
-        let pool_database = metadata_pool_database(config.as_ref(), database, client_session_id);
+        let pool_database =
+            self.routed_metadata_database(config.as_ref(), connection_id, database, client_session_id).await;
         let base_pool_key = base_pool_key_for_config(config.as_ref(), connection_id, pool_database, None, false);
         let pool_key =
             pool_key_for_session_role(config.as_ref(), base_pool_key, client_session_id, AgentSessionRole::Metadata);
@@ -8136,6 +8140,7 @@ impl AppState {
                 }
                 Some(PoolKind::Postgres(pool)) => Some(ConnectionDatabaseInfoSource::NativePostgres(pool.clone())),
                 Some(PoolKind::Mysql(pool, _)) => Some(ConnectionDatabaseInfoSource::NativeMysql(pool.clone())),
+                Some(PoolKind::Sqlite(pool)) => Some(ConnectionDatabaseInfoSource::NativeSqlite(pool.clone())),
                 Some(PoolKind::SqlServer(client)) => {
                     Some(ConnectionDatabaseInfoSource::NativeSqlServer(client.clone()))
                 }
@@ -8186,6 +8191,7 @@ impl AppState {
                     .await?;
                 Ok(database_info_from_protocol_value(&response))
             }
+            Some(ConnectionDatabaseInfoSource::NativeSqlite(pool)) => db::sqlite::database_connection_info(&pool).await,
             Some(ConnectionDatabaseInfoSource::NativeMysql(pool)) => {
                 db::mysql::database_connection_info(&pool, db::mysql::protocol_product_name(&config)).await.map(Some)
             }
@@ -11599,6 +11605,24 @@ mod tests {
     }
 
     #[test]
+    fn mysql_ads_browser_routes_only_named_databases_to_their_own_pools() {
+        let mut config = mysql_config(Some("default_db"));
+        config.database_info = Some(super::DatabaseConnectionInfo {
+            product_version: Some("5.1.31-MySQL-ADS ".into()),
+            ..Default::default()
+        });
+        assert_eq!(metadata_pool_database(Some(&config), None, None), None);
+        for database in ["sales", "orders"] {
+            assert_eq!(metadata_pool_database(Some(&config), Some(database), None), Some(database));
+        }
+        config.mysql_connection_limit = 1;
+        assert_eq!(metadata_pool_database(Some(&config), Some("sales"), None), None);
+        config.mysql_connection_limit = 0;
+        config.database_info.as_mut().unwrap().product_version = Some("5.1.31-mysql".into());
+        assert_eq!(metadata_pool_database(Some(&config), Some("sales"), None), None);
+    }
+
+    #[test]
     fn legacy_sqlserver_metadata_reuses_connection_pool_across_databases() {
         let mut config = mysql_config(Some("master"));
         config.db_type = DatabaseType::SqlServer;
@@ -14067,6 +14091,30 @@ sleep 30
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jdbc_plugin_env_reports_missing_execute_permission_on_managed_java() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::test_storage::open(&dir.path().join("storage.db")).await.unwrap();
+        let state = AppState::new_with_plugin_and_agent_dir_and_app_version(
+            storage,
+            dir.path().join("plugins"),
+            dir.path().join("agents"),
+            "0.0.0-test",
+        );
+        let java = state.agent_manager.jre_java_path(DEFAULT_JRE_KEY);
+        touch_executable(&java);
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let Err(error) = state.external_driver_runtime_env("jdbc") else {
+            panic!("expected the managed Java permission error");
+        };
+        assert!(error.contains("has no execute permission"), "{error}");
+        assert!(error.contains("Driver Manager"), "{error}");
+    }
+
     #[tokio::test]
     async fn jdbc_plugin_env_uses_custom_java_runtime() {
         let dir = std::env::temp_dir().join(format!("dbx-core-jdbc-custom-jre-{}", uuid::Uuid::new_v4()));
@@ -15258,6 +15306,7 @@ sleep 30
         // credentials, and a SQLite password intentionally opts into SQLCipher.
         config.username.clear();
         config.password.clear();
+        config.url_params = Some("dbx_sqlite_encoding=UTF-16BE".to_string());
 
         state.configs.write().await.insert(config.id.clone(), config);
 
@@ -15267,6 +15316,15 @@ sleep 30
         let databases = schema::list_databases_core(&state, "sqlite-conn").await.unwrap();
         assert_eq!(databases.len(), 1);
         assert_eq!(databases[0].name, "main");
+        let info = state.connection_database_info("sqlite-conn", None).await.unwrap().unwrap();
+        assert_eq!(info.server_charset, None);
+        assert_eq!(db_path.metadata().unwrap().len(), 0);
+        let Some(PoolKind::Sqlite(pool)) = state.pool_handle(&pool_key).await else {
+            panic!("expected the local SQLite pool");
+        };
+        db::sqlite::execute_query(&pool, "CREATE TABLE t(x)").await.unwrap();
+        let info = state.connection_database_info("sqlite-conn", None).await.unwrap().unwrap();
+        assert_eq!(info.server_charset.as_deref(), Some("UTF-16BE"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

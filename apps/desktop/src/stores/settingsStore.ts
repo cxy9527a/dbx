@@ -1,3 +1,4 @@
+import { normalizeMainWindowTitle } from "@/lib/settings/mainWindowTitle";
 import { sqlDiagnosticsPolicy, sqlDiagnosticsModeForSwitch } from "@/lib/settings/sqlSemanticDiagnostics";
 import { normalizeUpdateDownloadSource } from "@/lib/updates/downloadSource";
 import { DEFAULT_TOOLBAR_ITEM_ORDER, normalizePinnedToolbarMenuItems, normalizeToolbarItemOrder, type ToolbarItemKey, type ToolbarMenuItemKey } from "@/lib/settings/toolbarCustomization";
@@ -963,7 +964,9 @@ const RESULT_RUN_DISPLAY_MODES = ["tabs", "list"] as const;
 export type ResultRunDisplayMode = (typeof RESULT_RUN_DISPLAY_MODES)[number];
 export const RESULT_TAB_NAMING_MODES = ["source", "ordinal", "comment"] as const;
 export type ResultTabNamingMode = (typeof RESULT_TAB_NAMING_MODES)[number];
+const NON_TABULAR_OUTPUTS = ["auto", "summary", "messages"] as const;
 const MULTI_STATEMENT_DEFAULT_VIEWS = ["result", "summary"] as const;
+export type NonTabularOutput = (typeof NON_TABULAR_OUTPUTS)[number];
 export type MultiStatementDefaultView = (typeof MULTI_STATEMENT_DEFAULT_VIEWS)[number];
 export const DEFAULT_EXPLAIN_VIEWS = ["canvas", "tree", "summary", "table", "raw"] as const;
 export type DefaultExplainView = (typeof DEFAULT_EXPLAIN_VIEWS)[number];
@@ -1167,6 +1170,7 @@ export interface EditorSettings {
   locateCursorOnGutterExecute: boolean;
   notifySlowQueryCompletion: boolean;
   showLineNumbers: boolean;
+  showStatementEndFoldMarkers: boolean;
   showCurrentStatementFrame: boolean;
   showInsertValueHints: boolean;
   /** Whether the query toolbar connection picker shows the full group path. */
@@ -1240,7 +1244,9 @@ export interface EditorSettings {
   tabDoubleClickAction: "default" | "close" | "none";
   /** 分组标签在水平标签栏中的行数：single 为分组与标签混排一行，two-row 为分组独占一行。 */
   tabGroupRows: TabGroupRowMode;
+  mainWindowTitle: string;
   tabGroupFollowsSidebar: boolean;
+  allowSmallMainWindow: boolean;
   appLayout: "separated" | "classic";
   webLogoPosition: WebLogoPosition;
   windowControlsStyle: WindowControlsStyle;
@@ -1341,6 +1347,7 @@ export interface EditorSettings {
   showQueryResultDdlButton: boolean;
   defaultAutoKeepResults: boolean;
   pinResultTabOnClick: boolean;
+  nonTabularOutput: NonTabularOutput;
   multiStatementDefaultView: MultiStatementDefaultView;
   defaultExplainView: DefaultExplainView;
   dataGridAutoTransposeSingleRow: boolean;
@@ -1685,6 +1692,7 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   locateCursorOnGutterExecute: true,
   notifySlowQueryCompletion: false,
   showLineNumbers: true,
+  showStatementEndFoldMarkers: true,
   showCurrentStatementFrame: true,
   showInsertValueHints: true,
   showConnectionGroupPath: false,
@@ -1749,7 +1757,9 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   tabMaxWidth: 0,
   tabDoubleClickAction: "default",
   tabGroupRows: "single",
+  mainWindowTitle: "",
   tabGroupFollowsSidebar: false,
+  allowSmallMainWindow: false,
   appLayout: "classic",
   webLogoPosition: "left",
   windowControlsStyle: "native",
@@ -1821,6 +1831,7 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   showQueryResultDdlButton: true,
   defaultAutoKeepResults: false,
   pinResultTabOnClick: true,
+  nonTabularOutput: "auto",
   multiStatementDefaultView: "result",
   defaultExplainView: "canvas",
   dataGridAutoTransposeSingleRow: false,
@@ -2177,6 +2188,10 @@ function normalizeResultRunDisplayMode(value: unknown): ResultRunDisplayMode {
 
 function normalizeResultTabNamingMode(value: unknown): ResultTabNamingMode {
   return RESULT_TAB_NAMING_MODES.includes(value as ResultTabNamingMode) ? (value as ResultTabNamingMode) : DEFAULT_EDITOR_SETTINGS.resultTabNamingMode;
+}
+
+function normalizeNonTabularOutput(value: unknown): NonTabularOutput {
+  return NON_TABULAR_OUTPUTS.includes(value as NonTabularOutput) ? (value as NonTabularOutput) : DEFAULT_EDITOR_SETTINGS.nonTabularOutput;
 }
 
 function normalizeMultiStatementDefaultView(value: unknown): MultiStatementDefaultView {
@@ -2565,6 +2580,7 @@ export function normalizeEditorSettings(settings: Partial<EditorSettings> & Lega
     notifySlowQueryCompletion: settings.notifySlowQueryCompletion === true,
     locateCursorOnGutterExecute: typeof settings.locateCursorOnGutterExecute === "boolean" ? settings.locateCursorOnGutterExecute : DEFAULT_EDITOR_SETTINGS.locateCursorOnGutterExecute,
     showLineNumbers: typeof settings.showLineNumbers === "boolean" ? settings.showLineNumbers : DEFAULT_EDITOR_SETTINGS.showLineNumbers,
+    showStatementEndFoldMarkers: typeof settings.showStatementEndFoldMarkers === "boolean" ? settings.showStatementEndFoldMarkers : DEFAULT_EDITOR_SETTINGS.showStatementEndFoldMarkers,
     showCurrentStatementFrame: typeof settings.showCurrentStatementFrame === "boolean" ? settings.showCurrentStatementFrame : DEFAULT_EDITOR_SETTINGS.showCurrentStatementFrame,
     showInsertValueHints: typeof settings.showInsertValueHints === "boolean" ? settings.showInsertValueHints : DEFAULT_EDITOR_SETTINGS.showInsertValueHints,
     showConnectionGroupPath: typeof settings.showConnectionGroupPath === "boolean" ? settings.showConnectionGroupPath : DEFAULT_EDITOR_SETTINGS.showConnectionGroupPath,
@@ -2628,7 +2644,9 @@ export function normalizeEditorSettings(settings: Partial<EditorSettings> & Lega
     tabMaxWidth: normalizeTabMaxWidth(settings.tabMaxWidth),
     tabDoubleClickAction: normalizeTabDoubleClickAction(settings.tabDoubleClickAction),
     tabGroupRows: normalizeTabGroupRows(settings.tabGroupRows),
+    mainWindowTitle: normalizeMainWindowTitle(settings.mainWindowTitle),
     tabGroupFollowsSidebar: settings.tabGroupFollowsSidebar === true,
+    allowSmallMainWindow: settings.allowSmallMainWindow === true,
     appLayout: settings.appLayout ?? DEFAULT_EDITOR_SETTINGS.appLayout,
     webLogoPosition: normalizeWebLogoPosition(settings.webLogoPosition),
     windowControlsStyle: normalizeWindowControlsStyle(settings.windowControlsStyle),
@@ -2700,6 +2718,7 @@ export function normalizeEditorSettings(settings: Partial<EditorSettings> & Lega
     showQueryResultDdlButton: settings.showQueryResultDdlButton !== false,
     defaultAutoKeepResults: settings.defaultAutoKeepResults === true,
     pinResultTabOnClick: settings.pinResultTabOnClick !== false,
+    nonTabularOutput: normalizeNonTabularOutput(settings.nonTabularOutput),
     multiStatementDefaultView: normalizeMultiStatementDefaultView(settings.multiStatementDefaultView),
     defaultExplainView: normalizeDefaultExplainView(settings.defaultExplainView),
     dataGridAutoTransposeSingleRow: settings.dataGridAutoTransposeSingleRow === true,
@@ -3655,6 +3674,7 @@ export const useSettingsStore = defineStore("settings", () => {
     if (partial.locateCursorOnGutterExecute !== undefined) editorSettings.value.locateCursorOnGutterExecute = partial.locateCursorOnGutterExecute === true;
     if (partial.notifySlowQueryCompletion !== undefined) editorSettings.value.notifySlowQueryCompletion = partial.notifySlowQueryCompletion === true;
     if (partial.showLineNumbers !== undefined) editorSettings.value.showLineNumbers = partial.showLineNumbers === true;
+    if (partial.showStatementEndFoldMarkers !== undefined) editorSettings.value.showStatementEndFoldMarkers = partial.showStatementEndFoldMarkers === true;
     if (partial.showCurrentStatementFrame !== undefined) editorSettings.value.showCurrentStatementFrame = partial.showCurrentStatementFrame === true;
     if (partial.showInsertValueHints !== undefined) editorSettings.value.showInsertValueHints = partial.showInsertValueHints === true;
     if (partial.showConnectionGroupPath !== undefined) editorSettings.value.showConnectionGroupPath = partial.showConnectionGroupPath === true;
@@ -3734,7 +3754,9 @@ export const useSettingsStore = defineStore("settings", () => {
     if (partial.tabMaxWidth !== undefined) editorSettings.value.tabMaxWidth = normalizeTabMaxWidth(partial.tabMaxWidth);
     if (partial.tabDoubleClickAction !== undefined) editorSettings.value.tabDoubleClickAction = normalizeTabDoubleClickAction(partial.tabDoubleClickAction);
     if (partial.tabGroupRows !== undefined) editorSettings.value.tabGroupRows = normalizeTabGroupRows(partial.tabGroupRows);
+    if (partial.mainWindowTitle !== undefined) editorSettings.value.mainWindowTitle = normalizeMainWindowTitle(partial.mainWindowTitle);
     if (partial.tabGroupFollowsSidebar !== undefined) editorSettings.value.tabGroupFollowsSidebar = partial.tabGroupFollowsSidebar === true;
+    if (partial.allowSmallMainWindow !== undefined) editorSettings.value.allowSmallMainWindow = partial.allowSmallMainWindow === true;
     if (partial.appLayout !== undefined) editorSettings.value.appLayout = partial.appLayout;
     if (partial.webLogoPosition !== undefined) editorSettings.value.webLogoPosition = normalizeWebLogoPosition(partial.webLogoPosition);
     if (partial.windowControlsStyle !== undefined) editorSettings.value.windowControlsStyle = normalizeWindowControlsStyle(partial.windowControlsStyle);
@@ -3816,6 +3838,7 @@ export const useSettingsStore = defineStore("settings", () => {
     if (partial.showQueryResultDdlButton !== undefined) editorSettings.value.showQueryResultDdlButton = partial.showQueryResultDdlButton !== false;
     if (partial.defaultAutoKeepResults !== undefined) editorSettings.value.defaultAutoKeepResults = partial.defaultAutoKeepResults === true;
     if (partial.pinResultTabOnClick !== undefined) editorSettings.value.pinResultTabOnClick = partial.pinResultTabOnClick !== false;
+    if (partial.nonTabularOutput !== undefined) editorSettings.value.nonTabularOutput = normalizeNonTabularOutput(partial.nonTabularOutput);
     if (partial.multiStatementDefaultView !== undefined) editorSettings.value.multiStatementDefaultView = normalizeMultiStatementDefaultView(partial.multiStatementDefaultView);
     if (partial.defaultExplainView !== undefined) editorSettings.value.defaultExplainView = normalizeDefaultExplainView(partial.defaultExplainView);
     if (partial.dataGridAutoTransposeSingleRow !== undefined) editorSettings.value.dataGridAutoTransposeSingleRow = partial.dataGridAutoTransposeSingleRow === true;
