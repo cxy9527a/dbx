@@ -1090,6 +1090,15 @@ export default withEnglishFallback({
     updateBlockedByOperations: "このプラグインのアクティブな操作が完了するまで待ってから、更新またはロールバックしてください。",
     updateInProgress: "このプラグインは現在更新中です。更新完了後に再試行してください。",
     filePreviewResize: "ドラッグまたは矢印キーでファイルプレビューの幅を調整します。ダブルクリックでリセットします",
+    folderGrants: {
+      title: "プロジェクトディレクトリ",
+      description: "このプラグインが読み書きを許可されているディレクトリです。取り消すと、プラグインは再申請が必要になります。",
+      none: "保存されているディレクトリはありません",
+      revoke: "ディレクトリアクセスの取り消し",
+      revokeFailed: "ディレクトリアクセスの取り消しに失敗しました：{message}",
+      needsConfirmation: "再確認が必要",
+      revokeNotPersisted: "認可記録をディスクから削除できませんでした。現在も有効です",
+    },
   },
   auth: {
     rateLimited: "{seconds} 秒後に再試行してください",
@@ -7489,6 +7498,7 @@ export default withEnglishFallback({
     typePlaceholder: "選択または入力...",
     noMatchingType: "一致する型がありません",
     length: "長さ",
+    lengthPrecision: "長さ/精度",
     lengthUnit: "長さの単位",
     unitPlaceholder: "単位",
     geometryTypePlaceholder: "ジオメトリタイプを選択または入力",

@@ -169,6 +169,7 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "routineSourceOpenMode",
   "sidebarTableSearchEnabled",
   "sidebarSearchOpenedDatabasesOnly",
+  "searchHistoryEnabled",
   "autoSelectActiveSidebarNode",
   "sidebarPinDefaultDatabase",
   "sidebarAutoExpandOnDatabaseActivation",

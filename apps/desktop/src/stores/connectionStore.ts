@@ -517,6 +517,7 @@ export const useConnectionStore = defineStore("connection", () => {
   const primaryVisibleObjectNames = ref<Record<string, string[]>>({});
   const sidebarSearchQuery = ref("");
   const sidebarTableSearchQueries = ref<Record<string, string>>({});
+  const sidebarNacosNamespaceSearchQueries = ref<Record<string, string>>({});
   type SidebarTableSearchIndexCacheEntry = { entries: TableInfo[] | null; stale: boolean; staleAt: number };
   // Cached indexes are published immediately, then ordinary global search can
   // revalidate them in the background. Keep resolved values and in-flight
@@ -838,6 +839,7 @@ export const useConnectionStore = defineStore("connection", () => {
     clearEtcdAccessCapabilities,
     clearSidebarStorageCaches,
     clearPrimaryVisibleObjectNames,
+    clearSidebarNacosNamespaceSearchQuery,
     clearConnectionIdentifierQuote,
     invalidateCompletionCache: (id, database, options) => invalidateCompletionCache(id, database, options),
     forgetPagedTreeLists,
@@ -1300,6 +1302,7 @@ export const useConnectionStore = defineStore("connection", () => {
     clearEtcdAccessCapabilities(connectionId);
     clearSidebarStorageCaches(connectionId);
     clearPrimaryVisibleObjectNames(connectionId);
+    clearSidebarNacosNamespaceSearchQuery(connectionId);
     clearConnectionIdentifierQuote(connectionId);
     clearConnectionNodeLoading(connectionId);
     clearConnectionPoolState(connectionId);
@@ -4535,6 +4538,7 @@ export const useConnectionStore = defineStore("connection", () => {
       connectedIds.value.delete(id);
       clearSidebarStorageCaches(id);
       clearPrimaryVisibleObjectNames(id);
+      clearSidebarNacosNamespaceSearchQuery(id);
       clearConnectionIdentifierQuote(id);
       clearConnectionPoolState(id);
       resetConnectionAttemptsForConfigChange(id);
@@ -4615,6 +4619,7 @@ export const useConnectionStore = defineStore("connection", () => {
     const { useQueryStore } = await import("@/stores/queryStore");
     useQueryStore().syncTabsDatabaseForConnectionEdit(config.id, previousDatabase, config.database ?? "");
     clearPrimaryVisibleObjectNames(config.id);
+    clearSidebarNacosNamespaceSearchQuery(config.id);
     connectedIds.value.delete(config.id);
     // 编辑连接会在保存后重新连上，不是"用户关闭"，标记和旧退避/熔断都不该留下。
     clearConnectionClosedByUser(config.id);
@@ -5816,7 +5821,16 @@ export const useConnectionStore = defineStore("connection", () => {
   async function loadNacosNamespaces(connectionId: string, options?: LoadTreeOptions) {
     const node = findConnectionNode(connectionId);
     return runConnectionTreeMetadataLoad(connectionId, node, async (load) => {
-      if (useCachedChildren(node!, options, load)) return;
+      if (useCachedChildren(node!, options, load)) {
+        const liveNode = treeNodeLoadTarget(load);
+        if (liveNode?.children?.some((child) => child.type === "nacos-namespace-search-control")) {
+          setChildren(
+            liveNode,
+            liveNode.children.filter((child) => child.type !== "nacos-namespace-search-control"),
+          );
+        }
+        return;
+      }
 
       const sidebarSnapshot = await api.nacosSidebarSnapshot(connectionId);
       const namespaces = normalizeNacosNamespacesForDisplay(sidebarSnapshot.namespaces);
@@ -7593,6 +7607,21 @@ export const useConnectionStore = defineStore("connection", () => {
       delete next[parentNodeId];
     }
     sidebarTableSearchQueries.value = next;
+  }
+
+  function setSidebarNacosNamespaceSearchQuery(connectionId: string, query: string) {
+    const normalized = query.trim();
+    const next = { ...sidebarNacosNamespaceSearchQueries.value };
+    if (normalized) next[connectionId] = query;
+    else delete next[connectionId];
+    sidebarNacosNamespaceSearchQueries.value = next;
+  }
+
+  function clearSidebarNacosNamespaceSearchQuery(connectionId: string) {
+    if (!(connectionId in sidebarNacosNamespaceSearchQueries.value)) return;
+    const next = { ...sidebarNacosNamespaceSearchQueries.value };
+    delete next[connectionId];
+    sidebarNacosNamespaceSearchQueries.value = next;
   }
 
   async function refreshSidebarTableSearch(parentNodeId: string) {
@@ -10030,6 +10059,7 @@ export const useConnectionStore = defineStore("connection", () => {
     findSidebarSearchDetailNode,
     clearSidebarSearchDetailTables,
     sidebarTableSearchQueries,
+    sidebarNacosNamespaceSearchQueries,
     sidebarTableSearchIndexInvalidation,
     sidebarTableCommentUpdate,
     sidebarTableNameFilters,
@@ -10038,6 +10068,7 @@ export const useConnectionStore = defineStore("connection", () => {
     setSidebarTableNameFilter,
     refreshTreeNodeForTableNameFilter,
     setSidebarTableSearchQuery,
+    setSidebarNacosNamespaceSearchQuery,
     refreshSidebarTableSearch,
     loadSidebarTableSearchIndex,
     ensureSidebarTableSearchIndex,

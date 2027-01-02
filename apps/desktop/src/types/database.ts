@@ -2461,6 +2461,7 @@ export type TreeNodeType =
   | "saved-sql-folder"
   | "saved-sql-file"
   | "table-search-control"
+  | "nacos-namespace-search-control"
   | "load-more"
   | "column"
   | "type-attribute"
@@ -2548,6 +2549,7 @@ export interface TreeNode {
   mqInitialTab?: "topics";
   nacosNamespace?: string;
   nacosNamespaceName?: string;
+  nacosNamespaceSearchParentId?: string;
   schema?: string;
   tableName?: string;
   columnIndexKind?: "primary" | "unique" | "index";
@@ -2986,6 +2988,14 @@ export interface QueryTab extends ResultPayload, ResultViewState, ResultResidenc
   sql: string;
   savedSqlId?: string;
   externalSqlPath?: string;
+  /** Opaque target for editor files opened through a granted plugin folder. */
+  externalSqlFolderEntry?: {
+    pluginId: string;
+    folderHandleId: string;
+    relativePath: string;
+    /** Set when the file was moved outside the granted folder. */
+    blocked?: boolean;
+  };
   /** An explicit tab rename takes precedence over the external file display name. */
   externalSqlCustomTitle?: boolean;
   externalSqlEncoding?: "auto" | "utf8" | "utf8Bom" | "utf16le" | "utf16be" | "gbk";

@@ -920,6 +920,15 @@ export default withEnglishFallback({
     pluginIncompatible: "플러그인이 호환되지 않습니다",
     loadingTitle: "{title} 로드 중",
     compatibilityErrors: "호환성 검사 실패",
+    folderGrants: {
+      title: "프로젝트 디렉터리",
+      description: "이 플러그인에 읽기/쓰기가 승인된 디렉터리입니다. 철회하면 플러그인이 다시 신청해야 합니다.",
+      none: "저장된 디렉터리가 없습니다",
+      revoke: "디렉터리 접근 철회",
+      revokeFailed: "디렉터리 접근 철회 실패: {message}",
+      needsConfirmation: "재확인 필요",
+      revokeNotPersisted: "권한 부여 기록을 디스크에서 삭제하지 못했으며 현재 여전히 유효합니다",
+    },
   },
   auth: {
     rateLimited: "{seconds}초 후에 다시 시도해 주세요",
@@ -7373,6 +7382,7 @@ export default withEnglishFallback({
       numeric: "NUMERIC 선호도는 올바른 형식의 숫자 텍스트를 먼저 INTEGER로, 그 다음 REAL로 변환을 시도하며, 별도의 SQLite 저장 클래스가 아닙니다. DATE, DATETIME, TIME 선언 역시 NUMERIC 선호도를 가지며, ISO-8601 TEXT, 율리우스일 REAL 또는 Unix 시간 INTEGER를 일관되게 사용하세요.",
     },
     length: "길이",
+    lengthPrecision: "길이/정밀도",
     lengthUnit: "길이 단위",
     unitPlaceholder: "단위",
     geometryTypePlaceholder: "지오메트리 유형을 선택하거나 입력",
